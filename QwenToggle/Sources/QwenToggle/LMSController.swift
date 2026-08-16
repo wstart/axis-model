@@ -2,13 +2,19 @@ import Foundation
 import Darwin
 import SwiftUI
 
-/// 目标模型的固定配置。换模型只需改这里。
+/// 目标模型与自建服务的配置。换模型只需改这里。
 enum Target {
     static let modelKey = "qwen3.8-27b-oq4"
     static let identifier = "qwen38"
     static let displayName = "Qwen3.8 27B (MLX oQ4)"
     /// 加载参数：MLX 的 KV cache 动态分配，不必限制上下文
     static let loadArgs = ["--gpu", "max", "--parallel", "4"]
+
+    // 自建 MLX 服务
+    static let modelPath = "\(NSHomeDirectory())/Desktop/model/Qwen3.8-27B-oQ4"
+    static let serverDir = "\(NSHomeDirectory())/Desktop/llm_deepseek/mlx_server"
+    static let port = 1234
+    static let contextDir = "\(NSHomeDirectory())/Library/Logs/QwenToggle/contexts"
 }
 
 /// lms 命令的执行结果

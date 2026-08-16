@@ -1,0 +1,186 @@
+import Foundation
+
+/// 自建 MLX 服务的运行时数据
+struct ServerStats: Sendable, Equatable {
+    var rpm: Double = 0
+    var tpmIn: Int = 0
+    var tpmOut: Int = 0
+    var tpmTotal: Int = 0
+    var cacheHitRate: Double = 0
+    var cacheHits: Int = 0
+    var cacheMisses: Int = 0
+    var totalRequests: Int = 0
+    var totalIn: Int = 0
+    var totalOut: Int = 0
+    var uptime: Double = 0
+    var windowRequests: Int = 0
+}
+
+struct SamplingConfig: Sendable, Equatable {
+    var temperature: Double = 0.7
+    var topP: Double = 0.8
+    var topK: Int = 20
+    var minP: Double = 0.0
+    var repetitionPenalty: Double = 1.05
+    var maxTokens: Int = 4096
+    /// 与服务端默认值保持一致，否则首次同步会互相覆盖
+    var enableThinking: Bool = false
+    var includeThinking: Bool = false
+
+    var asJSON: [String: Any] {
+        [
+            "temperature": temperature,
+            "top_p": topP,
+            "top_k": topK,
+            "min_p": minP,
+            "repetition_penalty": repetitionPenalty,
+            "max_tokens": maxTokens,
+            "enable_thinking": enableThinking,
+            "include_thinking": includeThinking,
+        ]
+    }
+}
+
+/// 一次请求的摘要
+struct RequestSummary: Identifiable, Sendable, Equatable {
+    let id: String
+    let time: Double
+    let inputTokens: Int
+    let outputTokens: Int
+    let cachedTokens: Int
+    let duration: Double
+    let tps: Double
+    let nMessages: Int
+    let nTools: Int
+    let stopReason: String
+    let preview: String
+}
+
+enum ServerAPI {
+    static let base = "http://127.0.0.1:\(Target.port)"
+
+    private static func get(_ path: String, timeout: TimeInterval = 3) -> [String: Any]? {
+        guard let url = URL(string: base + path) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        let sem = DispatchSemaphore(value: 0)
+        var result: [String: Any]?
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                result = j
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeout + 1)
+        return result
+    }
+
+    @discardableResult
+    private static func post(_ path: String, _ body: [String: Any],
+                             timeout: TimeInterval = 5) -> [String: Any]? {
+        guard let url = URL(string: base + path) else { return nil }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeout
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        let sem = DispatchSemaphore(value: 0)
+        var result: [String: Any]?
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                result = j
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeout + 1)
+        return result
+    }
+
+    static func health() -> Bool {
+        guard let j = get("/health", timeout: 2) else { return false }
+        return (j["status"] as? String) == "ok"
+    }
+
+    static func stats() -> ServerStats? {
+        guard let j = get("/stats") else { return nil }
+        var s = ServerStats()
+        s.rpm = j["rpm"] as? Double ?? 0
+        s.tpmIn = j["tpm_in"] as? Int ?? 0
+        s.tpmOut = j["tpm_out"] as? Int ?? 0
+        s.tpmTotal = j["tpm_total"] as? Int ?? 0
+        s.cacheHitRate = j["cache_hit_rate"] as? Double ?? 0
+        s.cacheHits = j["cache_hits"] as? Int ?? 0
+        s.cacheMisses = j["cache_misses"] as? Int ?? 0
+        s.totalRequests = j["total_requests"] as? Int ?? 0
+        s.totalIn = j["total_in"] as? Int ?? 0
+        s.totalOut = j["total_out"] as? Int ?? 0
+        s.uptime = j["uptime"] as? Double ?? 0
+        s.windowRequests = j["window_requests"] as? Int ?? 0
+        return s
+    }
+
+    static func config() -> SamplingConfig? {
+        guard let j = get("/config") else { return nil }
+        var c = SamplingConfig()
+        c.temperature = j["temperature"] as? Double ?? c.temperature
+        c.topP = j["top_p"] as? Double ?? c.topP
+        c.topK = j["top_k"] as? Int ?? c.topK
+        c.minP = j["min_p"] as? Double ?? c.minP
+        c.repetitionPenalty = j["repetition_penalty"] as? Double ?? c.repetitionPenalty
+        c.maxTokens = j["max_tokens"] as? Int ?? c.maxTokens
+        c.enableThinking = j["enable_thinking"] as? Bool ?? c.enableThinking
+        c.includeThinking = j["include_thinking"] as? Bool ?? c.includeThinking
+        return c
+    }
+
+    /// 返回变更说明，便于写日志
+    static func updateConfig(_ c: SamplingConfig) -> [String] {
+        guard let j = post("/config", c.asJSON) else { return [] }
+        return j["changed"] as? [String] ?? []
+    }
+
+    static func clearCache() -> Bool {
+        post("/cache/clear", [:])?["ok"] as? Bool ?? false
+    }
+
+    static func contexts() -> [RequestSummary] {
+        guard let j = get("/contexts", timeout: 5),
+              let arr = j["contexts"] as? [[String: Any]] else { return [] }
+        return arr.compactMap { d in
+            guard let id = d["id"] as? String else { return nil }
+            return RequestSummary(
+                id: id,
+                time: d["time"] as? Double ?? 0,
+                inputTokens: d["input_tokens"] as? Int ?? 0,
+                outputTokens: d["output_tokens"] as? Int ?? 0,
+                cachedTokens: d["cached_tokens"] as? Int ?? 0,
+                duration: d["duration"] as? Double ?? 0,
+                tps: d["tps"] as? Double ?? 0,
+                nMessages: d["n_messages"] as? Int ?? 0,
+                nTools: d["n_tools"] as? Int ?? 0,
+                stopReason: d["stop_reason"] as? String ?? "",
+                preview: d["preview"] as? String ?? ""
+            )
+        }.reversed()
+    }
+
+    /// 某次请求的完整上下文（原样 JSON 文本，供查看）
+    static func contextDetail(_ id: String) -> String? {
+        guard let url = URL(string: base + "/contexts/" + id) else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        let sem = DispatchSemaphore(value: 0)
+        var text: String?
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let data,
+               let obj = try? JSONSerialization.jsonObject(with: data),
+               let pretty = try? JSONSerialization.data(withJSONObject: obj,
+                                                        options: [.prettyPrinted, .withoutEscapingSlashes]) {
+                text = String(data: pretty, encoding: .utf8)
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 9)
+        return text
+    }
+}

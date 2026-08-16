@@ -4,15 +4,16 @@ import AppKit
 @main
 struct QwenToggleApp: App {
     @StateObject private var controller = LMSController()
+    @StateObject private var server = MLXServerController()
     @StateObject private var logStore = LogStore.shared
 
     var body: some Scene {
         MenuBarExtra {
-            MenuView(c: controller)
+            MenuView(c: controller, s: server)
                 .onAppear { controller.start() }
         } label: {
-            // 已加载时图标填充，未加载时空心，一眼看出状态
-            Image(systemName: controller.modelLoaded ? "cpu.fill" : "cpu")
+            // 服务在跑时实心，一眼看出状态
+            Image(systemName: (server.running || controller.modelLoaded) ? "cpu.fill" : "cpu")
         }
         .menuBarExtraStyle(.window)
 
@@ -20,6 +21,16 @@ struct QwenToggleApp: App {
             LogView(store: logStore)
         }
         .defaultSize(width: 720, height: 460)
-        .windowResizability(.contentMinSize)
+
+        Window("请求上下文", id: "contexts") {
+            ContextsView(s: server)
+        }
+        .defaultSize(width: 900, height: 560)
+
+        Window("采样参数", id: "settings") {
+            SettingsView(s: server)
+        }
+        .defaultSize(width: 460, height: 560)
+        .windowResizability(.contentSize)
     }
 }

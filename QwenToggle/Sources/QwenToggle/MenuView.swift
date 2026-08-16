@@ -3,15 +3,16 @@ import AppKit
 
 struct MenuView: View {
     @ObservedObject var c: LMSController
+    @ObservedObject var s: MLXServerController
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
             Divider().padding(.vertical, 10)
-            serverRow
+            ServerPanel(s: s)
             Divider().padding(.vertical, 10)
-            modelCard
+            lmStudioSection
             if let err = c.lastError { errorRow(err) }
             Divider().padding(.vertical, 10)
             clientsSection
@@ -39,7 +40,41 @@ struct MenuView: View {
         }
     }
 
-    // MARK: LM Studio 服务
+    // MARK: LM Studio（备选后端，默认折叠）
+
+    @State private var showLMStudio = false
+
+    private var lmStudioSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) { showLMStudio.toggle() }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: showLMStudio ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 8))
+                    Text("LM Studio（备选）")
+                        .font(.system(size: 11))
+                    if c.serverOn || c.modelLoaded {
+                        Circle().fill(Color.orange).frame(width: 5, height: 5)
+                    }
+                    Spacer()
+                }
+                .foregroundStyle(.secondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if showLMStudio {
+                serverRow
+                modelCard
+                if s.running && (c.serverOn || c.modelLoaded) {
+                    Text("两个后端都占着 1234 端口，同时开会冲突")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.orange)
+                }
+            }
+        }
+    }
 
     private var serverRow: some View {
         HStack(spacing: 8) {
@@ -48,9 +83,9 @@ struct MenuView: View {
                 .frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 1) {
                 Text("LM Studio 服务")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                 Text(c.serverOn ? "运行中 · 端口 1234" : "已停止")
-                    .font(.system(size: 10))
+                    .font(.system(size: 9))
                     .foregroundStyle(.secondary)
             }
             Spacer()

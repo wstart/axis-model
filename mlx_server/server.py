@@ -1,0 +1,495 @@
+#!/usr/bin/env python3
+"""MLX 推理服务：直接用 mlx-lm 跑本地模型，对外提供 Anthropic Messages API。
+
+相比走 LM Studio，这里能拿到每个请求的完整上下文、精确 token 数，
+并且所有采样参数都可以实时调整。
+
+  python3 server.py --model /path/to/model --port 1234
+
+运行时接口：
+  POST /v1/messages        Anthropic 协议（支持 stream）
+  GET  /v1/models          模型列表
+  GET  /stats              TPM / RPM / 缓存命中率
+  GET  /contexts           最近请求摘要
+  GET  /contexts/<id>      某次请求的完整上下文
+  GET  /config             当前采样参数
+  POST /config             修改采样参数
+  GET  /health             存活探测
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import queue
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+import mlx.core as mx
+from mlx_lm import load
+from mlx_lm.generate import stream_generate
+from mlx_lm.sample_utils import make_sampler
+
+from cache_manager import PromptCacheManager
+from protocol import (
+    to_chat_messages, to_template_tools, build_content_blocks,
+    split_thinking, parse_tool_calls, strip_tool_calls,
+)
+from stats import Stats
+
+
+# ---------------- 可调参数 ----------------
+
+class Config:
+    """采样参数。Qwen 官方推荐：思考模式 temp=0.6/top_p=0.95/top_k=20。"""
+
+    def __init__(self):
+        self.temperature = 0.7
+        self.top_p = 0.8
+        self.top_k = 20
+        self.min_p = 0.0
+        self.repetition_penalty = 1.05
+        self.repetition_context_size = 20
+        self.max_tokens = 4096          # 客户端没给时的默认上限
+        self.include_thinking = False   # 是否把 <think> 作为 thinking block 返回
+        # 默认关闭思考：实测同样问题 47tok/2.8s → 2tok/0.4s，答案一致，
+        # 工具调用正确性也不受影响。复杂推理任务可随时打开。
+        self.enable_thinking = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {k: v for k, v in self.__dict__.items()}
+
+    def update(self, data: dict[str, Any]) -> list[str]:
+        changed = []
+        for k, v in data.items():
+            if not hasattr(self, k):
+                continue
+            old = getattr(self, k)
+            try:
+                if isinstance(old, bool):
+                    v = bool(v)
+                elif isinstance(old, int) and not isinstance(old, bool):
+                    v = int(v)
+                elif isinstance(old, float):
+                    v = float(v)
+            except (TypeError, ValueError):
+                continue
+            if v != old:
+                setattr(self, k, v)
+                changed.append(f"{k}: {old} → {v}")
+        return changed
+
+
+# ---------------- 推理引擎 ----------------
+
+class Engine:
+    """MLX 的 GPU stream 是线程本地的，模型加载和所有推理必须在同一个线程里做，
+    否则换线程会报 "There is no Stream(gpu, N) in current thread"。
+    这里用一个专用工作线程 + 任务队列来保证这一点（顺带也实现了串行）。"""
+
+    def __init__(self, model_path: str, model_id: str, ctx_dir: Path | None):
+        self.model_path = model_path
+        self.model_id = model_id
+        self.cfg = Config()
+        self.stats = Stats(context_dir=ctx_dir)
+        self.loaded_at: float | None = None
+        self.model = None
+        self.tokenizer = None
+        self.cache: PromptCacheManager | None = None
+
+        self._queue: "queue.Queue[dict[str, Any]]" = queue.Queue()
+        self._ready = threading.Event()
+        self._load_error: Exception | None = None
+        self._worker = threading.Thread(target=self._run, name="mlx-worker", daemon=True)
+        self._worker.start()
+        self._ready.wait()
+        if self._load_error:
+            raise self._load_error
+
+    # 工作线程：加载 + 消费任务
+    def _run(self):
+        try:
+            print(f"[启动] 加载模型 {self.model_path}", flush=True)
+            t = time.time()
+            self.model, self.tokenizer = load(self.model_path)
+            self.cache = PromptCacheManager(self.model)
+            self.loaded_at = time.time()
+            print(f"[启动] 加载完成，耗时 {self.loaded_at - t:.1f}s", flush=True)
+        except Exception as e:
+            self._load_error = e
+        finally:
+            self._ready.set()
+        if self._load_error:
+            return
+
+        while True:
+            task = self._queue.get()
+            try:
+                task["result"] = self._generate_sync(task["body"])
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                task["error"] = e
+            finally:
+                task["done"].set()
+
+    def submit(self, body: dict[str, Any]) -> dict[str, Any]:
+        """外部入口：把请求丢进队列，等工作线程处理完。"""
+        task: dict[str, Any] = {"body": body, "done": threading.Event()}
+        self._queue.put(task)
+        task["done"].wait()
+        if task.get("error"):
+            raise task["error"]
+        return task["result"]
+
+    # ---- prompt 构造 ----
+
+    def render(self, body: dict[str, Any]) -> tuple[str, list[int]]:
+        msgs = to_chat_messages(body)
+        tools = to_template_tools(body.get("tools"))
+        kwargs: dict[str, Any] = {"add_generation_prompt": True}
+        if tools:
+            kwargs["tools"] = tools
+        if not self.cfg.enable_thinking:
+            # Qwen3 系列模板认这个开关，关掉后不再生成 <think> 段
+            kwargs["enable_thinking"] = False
+        try:
+            ids = self.tokenizer.apply_chat_template(msgs, **kwargs)
+        except Exception as e:
+            # 模板不接受 tools / enable_thinking 时逐级退化
+            print(f"[警告] 模板渲染失败({e})，回退简化模式", flush=True)
+            try:
+                ids = self.tokenizer.apply_chat_template(
+                    msgs, add_generation_prompt=True, **({"tools": tools} if tools else {}))
+            except Exception:
+                ids = self.tokenizer.apply_chat_template(msgs, add_generation_prompt=True)
+        if isinstance(ids, str):
+            ids = self.tokenizer.encode(ids)
+        text = self.tokenizer.decode(ids)
+        return text, list(ids)
+
+    def sampler(self, body: dict[str, Any]):
+        c = self.cfg
+        temp = body.get("temperature", c.temperature)
+        top_p = body.get("top_p", c.top_p)
+        top_k = body.get("top_k", c.top_k)
+        return make_sampler(
+            temp=float(temp),
+            top_p=float(top_p),
+            top_k=int(top_k),
+            min_p=float(c.min_p),
+        )
+
+    # ---- 生成 ----
+
+    def _generate_sync(self, body: dict[str, Any]) -> dict[str, Any]:
+        """只在工作线程里调用。"""
+        req_id = uuid.uuid4().hex
+        rendered, ids = self.render(body)
+        max_tokens = int(body.get("max_tokens") or self.cfg.max_tokens)
+
+        t0 = time.time()
+        cache, feed_ids, cached_n = self.cache.prepare(ids)
+
+        # 手动把 prompt 喂完（留最后一个 token 给生成启动），
+        # 然后拍快照。生成结束后恢复，cache 就不会被回复内容污染。
+        snap = None
+        if len(feed_ids) > 1:
+            step = 2048          # 分块，避免一次性 prefill 的内存峰值
+            head = feed_ids[:-1]
+            for i in range(0, len(head), step):
+                self.model(mx.array(head[i:i + step])[None], cache=cache)
+                mx.eval([c.state for c in cache])
+            snap = self.cache.capture(cache)
+            start_ids = feed_ids[-1:]
+        else:
+            snap = self.cache.capture(cache)
+            start_ids = feed_ids
+
+        pieces: list[str] = []
+        produced: list[int] = []
+        finish = "end_turn"
+
+        sampler = self.sampler(body)
+        for resp in stream_generate(
+            self.model, self.tokenizer,
+            prompt=mx.array(start_ids),
+            max_tokens=max_tokens,
+            sampler=sampler,
+            prompt_cache=cache,
+        ):
+            pieces.append(resp.text)
+            if resp.token is not None:
+                produced.append(resp.token)
+            if resp.finish_reason == "length":
+                finish = "max_tokens"
+
+        raw = "".join(pieces)
+        # 快照拍在「prompt 少最后一个 token」的位置，记录的序列要与之对应，
+        # 这样下次遇到同样的 prompt，只需重喂最后一个 token。
+        self.cache.commit_prompt_only(ids[:-1] if len(ids) > 1 else ids, snap)
+        elapsed = time.time() - t0
+
+        blocks, stop = build_content_blocks(raw, self.cfg.include_thinking)
+        if finish == "max_tokens" and stop != "tool_use":
+            stop = "max_tokens"
+
+        in_tok, out_tok = len(ids), len(produced)
+        self.stats.record(in_tok, out_tok, cached_n)
+        self.stats.record_context({
+            "id": req_id,
+            "time": t0,
+            "model": body.get("model", self.model_id),
+            "messages": body.get("messages"),
+            "system": body.get("system"),
+            "tools": body.get("tools"),
+            "rendered_prompt": rendered,
+            "raw_output": raw,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cached_tokens": cached_n,
+            "duration": round(elapsed, 2),
+            "tps": round(out_tok / elapsed, 1) if elapsed > 0 else 0,
+            "stream": bool(body.get("stream")),
+            "stop_reason": stop,
+            "sampling": {
+                "temperature": body.get("temperature", self.cfg.temperature),
+                "top_p": body.get("top_p", self.cfg.top_p),
+                "top_k": body.get("top_k", self.cfg.top_k),
+            },
+        })
+        print(f"[请求] in={in_tok} (缓存{cached_n}) out={out_tok} "
+              f"{elapsed:.1f}s {out_tok/elapsed if elapsed else 0:.1f}tok/s stop={stop}",
+              flush=True)
+
+        return {
+            "id": "msg_" + req_id[:24],
+            "type": "message",
+            "role": "assistant",
+            "content": blocks,
+            "model": body.get("model", self.model_id),
+            "stop_reason": stop,
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "cache_read_input_tokens": cached_n,
+            },
+            "_raw": raw,
+        }
+
+
+# ---------------- HTTP ----------------
+
+ENGINE: Engine | None = None
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    # -- 工具 --
+
+    def _json(self, obj: Any, code: int = 200):
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self) -> dict[str, Any]:
+        n = int(self.headers.get("Content-Length", 0))
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n))
+        except Exception:
+            return {}
+
+    def _sse(self, event: str, data: dict[str, Any]):
+        payload = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+        chunk = payload.encode()
+        self.wfile.write(b"%X\r\n%s\r\n" % (len(chunk), chunk))
+        self.wfile.flush()
+
+    # -- 路由 --
+
+    def do_GET(self):
+        assert ENGINE
+        path = self.path.split("?")[0]
+        if path == "/health":
+            self._json({"status": "ok", "model": ENGINE.model_id})
+        elif path in ("/v1/models", "/api/v0/models"):
+            self._json({"object": "list", "data": [{
+                "id": ENGINE.model_id, "object": "model",
+                "type": "llm", "state": "loaded",
+                "owned_by": "local-mlx",
+            }]})
+        elif path == "/stats":
+            s = ENGINE.stats.snapshot()
+            s["cached_tokens_in_cache"] = ENGINE.cache.cached_tokens
+            s["cache_hits"] = ENGINE.cache.hits
+            s["cache_misses"] = ENGINE.cache.misses
+            s["model"] = ENGINE.model_id
+            self._json(s)
+        elif path == "/config":
+            self._json(ENGINE.cfg.as_dict())
+        elif path == "/contexts":
+            self._json({"contexts": ENGINE.stats.recent_contexts()})
+        elif path.startswith("/contexts/"):
+            cid = path.split("/contexts/", 1)[1]
+            c = ENGINE.stats.context_by_id(cid)
+            self._json(c or {"error": "not found"}, 200 if c else 404)
+        else:
+            self._json({"error": f"未知路径 {path}"}, 404)
+
+    def do_POST(self):
+        assert ENGINE
+        path = self.path.split("?")[0]
+        body = self._body()
+
+        if path == "/config":
+            changed = ENGINE.cfg.update(body)
+            for c in changed:
+                print(f"[配置] {c}", flush=True)
+            self._json({"ok": True, "changed": changed, "config": ENGINE.cfg.as_dict()})
+            return
+
+        if path == "/cache/clear":
+            ENGINE.cache.invalidate()
+            print("[缓存] 已清空", flush=True)
+            self._json({"ok": True})
+            return
+
+        if path not in ("/v1/messages", "/v1/chat/completions"):
+            self._json({"error": f"未知路径 {path}"}, 404)
+            return
+
+        try:
+            if body.get("stream"):
+                self._stream(body)
+            else:
+                self._json(self._strip(ENGINE.submit(body)))
+        except BrokenPipeError:
+            pass
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            try:
+                self._json({"type": "error",
+                            "error": {"type": "server_error", "message": str(e)}}, 500)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _strip(result: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in result.items() if not k.startswith("_")}
+
+    # -- 流式 --
+
+    def _stream(self, body: dict[str, Any]):
+        assert ENGINE
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        msg_id = "msg_" + uuid.uuid4().hex[:24]
+        model = body.get("model", ENGINE.model_id)
+
+        self._sse("message_start", {
+            "type": "message_start",
+            "message": {
+                "id": msg_id, "type": "message", "role": "assistant",
+                "content": [], "model": model,
+                "stop_reason": None, "stop_sequence": None,
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+            },
+        })
+
+        # 先把整段生成出来再切块下发。
+        # 原因：工具调用的 XML 必须完整解析才能变成 tool_use block，
+        # 边生成边判断会把半截 <tool_call> 当正文发出去。
+        result = ENGINE.submit(body)
+        blocks = result["content"]
+
+        idx = 0
+        for b in blocks:
+            if b["type"] == "text":
+                self._sse("content_block_start", {
+                    "type": "content_block_start", "index": idx,
+                    "content_block": {"type": "text", "text": ""},
+                })
+                text = b["text"]
+                step = 24
+                for i in range(0, len(text), step):
+                    self._sse("content_block_delta", {
+                        "type": "content_block_delta", "index": idx,
+                        "delta": {"type": "text_delta", "text": text[i:i + step]},
+                    })
+                self._sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+            elif b["type"] == "thinking":
+                self._sse("content_block_start", {
+                    "type": "content_block_start", "index": idx,
+                    "content_block": {"type": "thinking", "thinking": ""},
+                })
+                self._sse("content_block_delta", {
+                    "type": "content_block_delta", "index": idx,
+                    "delta": {"type": "thinking_delta", "thinking": b["thinking"]},
+                })
+                self._sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+            elif b["type"] == "tool_use":
+                self._sse("content_block_start", {
+                    "type": "content_block_start", "index": idx,
+                    "content_block": {"type": "tool_use", "id": b["id"],
+                                      "name": b["name"], "input": {}},
+                })
+                self._sse("content_block_delta", {
+                    "type": "content_block_delta", "index": idx,
+                    "delta": {"type": "input_json_delta",
+                              "partial_json": json.dumps(b["input"], ensure_ascii=False)},
+                })
+                self._sse("content_block_stop", {"type": "content_block_stop", "index": idx})
+            idx += 1
+
+        self._sse("message_delta", {
+            "type": "message_delta",
+            "delta": {"stop_reason": result["stop_reason"], "stop_sequence": None},
+            "usage": {"output_tokens": result["usage"]["output_tokens"]},
+        })
+        self._sse("message_stop", {"type": "message_stop"})
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+
+def main():
+    global ENGINE
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True, help="模型目录")
+    ap.add_argument("--model-id", default="local", help="对外暴露的模型名")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=1234)
+    ap.add_argument("--context-dir", default="", help="完整上下文落盘目录，留空则只存内存")
+    args = ap.parse_args()
+
+    ctx_dir = Path(args.context_dir).expanduser() if args.context_dir else None
+    ENGINE = Engine(args.model, args.model_id, ctx_dir)
+
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"[就绪] http://{args.host}:{args.port}  模型名={args.model_id}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n[退出]", flush=True)
+
+
+if __name__ == "__main__":
+    main()

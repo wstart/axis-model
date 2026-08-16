@@ -1,0 +1,21 @@
+[启动] 加载模型 /Users/bbc/Desktop/model/Qwen3.8-27B-oQ4
+You are using a model of type qwen3_5 to instantiate a model of type . This is not supported for all configurations of models and can yield errors.
+[缓存] cache 层类型: ['ArraysCache', 'KVCache']
+[缓存] 可裁剪: False → 仅支持纯追加式复用
+[启动] 加载完成，耗时 1.3s
+[就绪] http://127.0.0.1:1234  模型名=qwen38
+[请求] in=618 (缓存0) out=9 3.8s 2.3tok/s stop=end_turn
+[请求] in=618 (缓存617) out=9 0.6s 15.6tok/s stop=end_turn
+[请求] in=618 (缓存617) out=9 0.6s 14.8tok/s stop=end_turn
+[请求] in=619 (缓存0) out=20 4.3s 4.7tok/s stop=max_tokens
+[请求] in=655 (缓存618) out=20 1.6s 12.9tok/s stop=max_tokens
+[请求] in=691 (缓存654) out=18 1.4s 12.7tok/s stop=end_turn
+[请求] in=724 (缓存690) out=13 1.2s 10.6tok/s stop=end_turn
+[请求] in=30589 (缓存0) out=8 165.3s 0.0tok/s stop=end_turn
+[请求] in=30589 (缓存30588) out=8 0.6s 12.3tok/s stop=end_turn
+[请求] in=30589 (缓存30588) out=8 0.8s 10.0tok/s stop=end_turn
+[请求] in=30589 (缓存30588) out=8 0.8s 10.6tok/s stop=end_turn
+[请求] in=30589 (缓存30588) out=8 0.8s 9.6tok/s stop=end_turn
+[请求] in=30589 (缓存30588) out=8 0.6s 13.0tok/s stop=end_turn
+[请求] in=30589 (缓存30588) out=8 0.6s 12.9tok/s stop=end_turn
+[请求] in=30589 (缓存30588) out=8 0.7s 10.9tok/s stop=end_turn
