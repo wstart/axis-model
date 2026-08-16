@@ -1,7 +1,9 @@
 import SwiftUI
+import AppKit
 
 struct MenuView: View {
     @ObservedObject var c: LMSController
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -238,6 +240,18 @@ struct MenuView: View {
                 c.refresh()
             } label: {
                 Label("刷新", systemImage: "arrow.clockwise")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Button {
+                openWindow(id: "log")
+                NSApp.activate(ignoringOtherApps: true)
+            } label: {
+                Label("日志", systemImage: "list.bullet.rectangle")
                     .font(.system(size: 11))
             }
             .buttonStyle(.plain)

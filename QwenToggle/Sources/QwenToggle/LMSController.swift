@@ -42,12 +42,29 @@ final class LMSController: ObservableObject {
     @Published var reachable = false      // API 端点是否可用
     @Published var clients: [ClientInfo] = []   // 谁在连推理端口
 
+    let log = LogStore.shared
     private var timer: Timer?
+    /// 用于检测变化、只在变化时记日志
+    private var lastServerOn: Bool?
+    private var lastLoaded: Bool?
+    private var lastStatus = ""
+    private var opStart: Date?
 
     // MARK: - 生命周期
 
+    private var started = false
+
+    init() {
+        // MenuBarExtra 的 onAppear 只在菜单被点开时触发，
+        // 不能依赖它启动轮询，否则不点菜单就完全不工作。
+        Task { @MainActor in self.start() }
+    }
+
     func start() {
+        guard !started else { return }   // MenuBarExtra 的 onAppear 会重复触发
+        started = true
         totalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
+        log.log(.info, "应用启动", detail: "lms: \(Self.lmsPath)\n目标模型: \(Target.modelKey) → \(Target.identifier)")
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -72,15 +89,65 @@ final class LMSController: ObservableObject {
             let clients = Self.detectClients()
             await MainActor.run { [weak self] in
                 guard let self, !self.busy else { return }
-                self.serverOn = info.serverOn
-                self.modelLoaded = info.loaded
-                self.modelStatus = info.status
-                self.modelSize = info.size
-                self.contextLen = info.context
-                self.reachable = info.serverOn
-                if self.clients != clients { self.clients = clients }
+                self.applyState(info, clients: clients)
             }
         }
+    }
+
+    /// 应用轮询结果，并把「变化」写进日志（避免每 3 秒刷屏）
+    private func applyState(_ info: Parsed, clients newClients: [ClientInfo]) {
+        if lastServerOn != info.serverOn {
+            if lastServerOn != nil {
+                log.log(info.serverOn ? .success : .warn,
+                        info.serverOn ? "LM Studio 服务已启动" : "LM Studio 服务已停止")
+            } else {
+                log.log(.info, "服务状态：\(info.serverOn ? "运行中" : "已停止")")
+            }
+            lastServerOn = info.serverOn
+        }
+
+        if lastLoaded != info.loaded {
+            if lastLoaded != nil {
+                log.log(info.loaded ? .success : .info,
+                        info.loaded ? "模型已加载：\(Target.identifier) (\(info.size))"
+                                    : "模型已卸载：\(Target.identifier)")
+            } else if info.loaded {
+                log.log(.info, "模型在线：\(Target.identifier) (\(info.size))")
+            }
+            lastLoaded = info.loaded
+        }
+
+        if info.loaded, lastStatus != info.status, !info.status.isEmpty {
+            let label: String
+            switch info.status {
+            case "GENERATING":        label = "开始生成"
+            case "PROCESSINGPROMPT":  label = "开始处理提示（prefill）"
+            case "IDLE":              label = "回到空闲"
+            default:                  label = "状态：\(info.status)"
+            }
+            log.log(.info, label)
+            lastStatus = info.status
+        }
+
+        // 客户端接入/断开
+        if clients != newClients {
+            let oldIDs = Set(clients.map(\.id))
+            let newIDs = Set(newClients.map(\.id))
+            for c in newClients where !oldIDs.contains(c.id) {
+                log.log(.info, "客户端接入：\(c.display) (PID \(c.id))")
+            }
+            for c in clients where !newIDs.contains(c.id) {
+                log.log(.info, "客户端断开：\(c.display) (PID \(c.id))")
+            }
+            clients = newClients
+        }
+
+        serverOn = info.serverOn
+        modelLoaded = info.loaded
+        modelStatus = info.status
+        modelSize = info.size
+        contextLen = info.context
+        reachable = info.serverOn
     }
 
     // MARK: - 操作
@@ -90,22 +157,36 @@ final class LMSController: ObservableObject {
         busy = true
         busyLabel = shouldLoad ? "加载中…" : "卸载中…"
         lastError = nil
+        opStart = Date()
+
+        var args: [String]
+        if shouldLoad {
+            args = ["load", Target.modelKey] + Target.loadArgs + ["--identifier", Target.identifier, "-y"]
+        } else {
+            args = ["unload", Target.identifier]
+        }
+        log.log(.info, shouldLoad ? "开始加载模型…" : "开始卸载模型…",
+                detail: "lms " + args.joined(separator: " "))
 
         Task.detached(priority: .userInitiated) {
-            let r: CmdResult
-            if shouldLoad {
-                var args = ["load", Target.modelKey]
-                args += Target.loadArgs
-                args += ["--identifier", Target.identifier, "-y"]
-                r = Self.run(args)
-            } else {
-                r = Self.run(["unload", Target.identifier])
-            }
+            let r = Self.run(args)
             await MainActor.run { [weak self] in
                 guard let self else { return }
+                let secs = self.opStart.map { Date().timeIntervalSince($0) } ?? 0
                 self.busy = false
                 self.busyLabel = ""
-                if !r.ok { self.lastError = Self.firstMeaningfulLine(r.output) }
+                if r.ok {
+                    self.log.log(.success,
+                                 String(format: "%@完成，耗时 %.1f 秒",
+                                        shouldLoad ? "加载" : "卸载", secs),
+                                 detail: Self.trimOutput(r.output))
+                } else {
+                    let msg = Self.firstMeaningfulLine(r.output)
+                    self.lastError = msg
+                    self.log.log(.error,
+                                 "\(shouldLoad ? "加载" : "卸载")失败：\(msg)",
+                                 detail: Self.trimOutput(r.output))
+                }
                 self.refresh()
             }
         }
@@ -116,6 +197,7 @@ final class LMSController: ObservableObject {
         busy = true
         busyLabel = shouldStart ? "启动服务…" : "停止服务…"
         lastError = nil
+        log.log(.info, shouldStart ? "启动 LM Studio 服务…" : "停止 LM Studio 服务…")
 
         Task.detached(priority: .userInitiated) {
             let r = Self.run(["server", shouldStart ? "start" : "stop"])
@@ -123,10 +205,22 @@ final class LMSController: ObservableObject {
                 guard let self else { return }
                 self.busy = false
                 self.busyLabel = ""
-                if !r.ok { self.lastError = Self.firstMeaningfulLine(r.output) }
+                if !r.ok {
+                    let msg = Self.firstMeaningfulLine(r.output)
+                    self.lastError = msg
+                    self.log.log(.error, "服务操作失败：\(msg)", detail: Self.trimOutput(r.output))
+                }
                 self.refresh()
             }
         }
+    }
+
+    /// 命令输出可能很长（含进度动画残留），截断后入日志
+    nonisolated static func trimOutput(_ s: String) -> String {
+        let lines = s.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("Loading") }
+        return lines.suffix(12).joined(separator: "\n")
     }
 
     // MARK: - 底层调用
@@ -252,22 +346,55 @@ final class LMSController: ObservableObject {
         }
 
         return agg.map { pid, v in
-            ClientInfo(id: pid, rawName: v.name,
-                       display: prettify(v.name), conns: v.count)
+            // lsof 的 COMMAND 只是可执行文件名，Claude Code 会显示成版本号（如 "2.1.233"），
+            // 必须取完整命令行才能认出来
+            let cmd = fullCommand(pid: pid)
+            return ClientInfo(id: pid, rawName: v.name,
+                              display: prettify(name: v.name, command: cmd),
+                              conns: v.count)
         }
         .sorted { $0.id < $1.id }
     }
 
-    /// 把进程名翻译成人看得懂的标签
-    nonisolated static func prettify(_ raw: String) -> String {
-        let n = raw.lowercased()
-        if n == "claude" || n.hasPrefix("claude") { return "Claude Code" }
-        if n.hasPrefix("python") { return "Python 脚本" }
+    /// ps -p <pid> -o command= 的完整命令行
+    nonisolated static func fullCommand(pid: Int32) -> String {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-p", String(pid), "-o", "command="]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return "" }
+        let d = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return String(data: d, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    /// 翻译成人看得懂的标签；Claude Code 附带 session 短 id 以区分多个会话
+    nonisolated static func prettify(name: String, command: String) -> String {
+        let c = command.lowercased()
+        let n = name.lowercased()
+
+        if c.contains("/claude/versions/") || c.contains("/claude ")
+            || n == "claude" || c.hasSuffix("/claude") {
+            if let sid = extract(flag: "--session-id", from: command) {
+                return "Claude Code · \(sid.prefix(8))"
+            }
+            return "Claude Code"
+        }
+        if n.hasPrefix("python") || c.contains("python") { return "Python 脚本" }
         if n.contains("node") { return "Node 程序" }
         if n.contains("curl") { return "curl" }
         if n.contains("lm studio") || n.contains("lmstudio") { return "LM Studio" }
-        if n.contains("code") { return "VS Code" }
-        return raw
+        if c.contains("visual studio code") || c.contains("/code ") { return "VS Code" }
+        return name
+    }
+
+    nonisolated static func extract(flag: String, from cmd: String) -> String? {
+        let parts = cmd.split(separator: " ").map(String.init)
+        guard let i = parts.firstIndex(of: flag), i + 1 < parts.count else { return nil }
+        return parts[i + 1]
     }
 
     // MARK: - 内存
