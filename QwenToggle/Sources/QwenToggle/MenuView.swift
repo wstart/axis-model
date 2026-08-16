@@ -1,0 +1,258 @@
+import SwiftUI
+
+struct MenuView: View {
+    @ObservedObject var c: LMSController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            header
+            Divider().padding(.vertical, 10)
+            serverRow
+            Divider().padding(.vertical, 10)
+            modelCard
+            if let err = c.lastError { errorRow(err) }
+            Divider().padding(.vertical, 10)
+            clientsSection
+            Divider().padding(.vertical, 10)
+            memoryRow
+            Divider().padding(.vertical, 10)
+            footer
+        }
+        .padding(14)
+        .frame(width: 302)
+    }
+
+    // MARK: 标题
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "cpu")
+                .foregroundStyle(.secondary)
+            Text("本地模型")
+                .font(.system(size: 13, weight: .semibold))
+            Spacer()
+            if c.busy {
+                ProgressView().controlSize(.small)
+            }
+        }
+    }
+
+    // MARK: LM Studio 服务
+
+    private var serverRow: some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(c.serverOn ? Color.green : Color.secondary.opacity(0.4))
+                .frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("LM Studio 服务")
+                    .font(.system(size: 12, weight: .medium))
+                Text(c.serverOn ? "运行中 · 端口 1234" : "已停止")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button(c.serverOn ? "停止" : "启动") { c.toggleServer() }
+                .controlSize(.small)
+                .disabled(c.busy)
+        }
+    }
+
+    // MARK: 模型卡片
+
+    private var modelCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(statusColor)
+                    .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(Target.displayName)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+            }
+
+            Button {
+                c.toggleModel()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: c.modelLoaded ? "eject.fill" : "play.fill")
+                        .font(.system(size: 9))
+                    Text(buttonTitle)
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 4)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(c.modelLoaded ? .secondary : .accentColor)
+            .disabled(c.busy || !c.serverOn)
+
+            if !c.serverOn {
+                Text("需要先启动 LM Studio 服务")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+
+    private var statusColor: Color {
+        if !c.modelLoaded { return .secondary.opacity(0.4) }
+        switch c.modelStatus {
+        case "IDLE": return .green
+        case "GENERATING", "PROCESSINGPROMPT": return .blue
+        default: return .green
+        }
+    }
+
+    private var subtitle: String {
+        if c.busy { return c.busyLabel }
+        guard c.modelLoaded else { return "未加载" }
+        var parts: [String] = []
+        if !c.modelSize.isEmpty { parts.append(c.modelSize) }
+        switch c.modelStatus {
+        case "GENERATING": parts.append("生成中")
+        case "PROCESSINGPROMPT": parts.append("处理提示中")
+        default: parts.append("就绪")
+        }
+        if !c.contextLen.isEmpty, let n = Int(c.contextLen) {
+            parts.append("\(n / 1024)K 上下文")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var buttonTitle: String {
+        if c.busy { return c.busyLabel }
+        return c.modelLoaded ? "卸载模型" : "加载模型"
+    }
+
+    // MARK: 错误
+
+    private func errorRow(_ msg: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 10))
+                .foregroundStyle(.orange)
+            Text(msg)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .lineLimit(3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 8)
+    }
+
+    // MARK: 谁在用
+
+    private var clientsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("连接的客户端")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text("\(c.clients.count)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(c.clients.isEmpty ? .secondary : .primary)
+            }
+
+            if c.clients.isEmpty {
+                Text("当前无人连接")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+            } else {
+                ForEach(c.clients) { cl in
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(busyClient(cl) ? Color.blue : Color.green.opacity(0.7))
+                            .frame(width: 5, height: 5)
+                        Text(cl.display)
+                            .font(.system(size: 11))
+                            .lineLimit(1)
+                        if cl.conns > 1 {
+                            Text("×\(cl.conns)")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text("PID \(cl.id)")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+        }
+    }
+
+    /// 模型正在忙且只有这一个客户端时，认为就是它在占用
+    private func busyClient(_ cl: ClientInfo) -> Bool {
+        (c.modelStatus == "GENERATING" || c.modelStatus == "PROCESSINGPROMPT")
+            && c.clients.count == 1
+    }
+
+    // MARK: 内存
+
+    private var memoryRow: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("内存占用")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(String(format: "%.1f / %.0f GB", c.wiredGB, c.totalGB))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.secondary.opacity(0.15))
+                    Capsule()
+                        .fill(memColor)
+                        .frame(width: max(2, geo.size.width * ratio))
+                }
+            }
+            .frame(height: 4)
+        }
+    }
+
+    private var ratio: Double {
+        guard c.totalGB > 0 else { return 0 }
+        return min(1, c.wiredGB / c.totalGB)
+    }
+
+    private var memColor: Color {
+        ratio > 0.85 ? .orange : .accentColor
+    }
+
+    // MARK: 底部
+
+    private var footer: some View {
+        HStack {
+            Button {
+                c.refresh()
+            } label: {
+                Label("刷新", systemImage: "arrow.clockwise")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Button {
+                NSApplication.shared.terminate(nil)
+            } label: {
+                Label("退出", systemImage: "power")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+        }
+    }
+}
