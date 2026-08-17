@@ -520,7 +520,33 @@ class Handler(BaseHTTPRequestHandler):
         # 先把整段生成出来再切块下发。
         # 原因：工具调用的 XML 必须完整解析才能变成 tool_use block，
         # 边生成边判断会把半截 <tool_call> 当正文发出去。
-        result = ENGINE.submit(body)
+        #
+        # 但首次建缓存要几分钟，这期间一个字节都不发，客户端会判定超时断开
+        # （日志里的 ConnectionResetError 就是这么来的）。
+        # 所以生成期间按 Anthropic 协议定期发 ping 保活。
+        holder: dict[str, Any] = {}
+
+        def _run():
+            try:
+                holder["result"] = ENGINE.submit(body)
+            except Exception as e:      # noqa: BLE001
+                holder["error"] = e
+
+        th = threading.Thread(target=_run, daemon=True)
+        th.start()
+        waited = 0.0
+        while th.is_alive():
+            th.join(timeout=5.0)
+            if th.is_alive():
+                waited += 5.0
+                try:
+                    self._sse("ping", {"type": "ping"})
+                except (BrokenPipeError, OSError):
+                    print(f"[流式] 客户端已断开（等待 {waited:.0f}s）", flush=True)
+                    return
+        if holder.get("error"):
+            raise holder["error"]
+        result = holder["result"]
         blocks = result["content"]
 
         idx = 0
