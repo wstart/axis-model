@@ -14,6 +14,10 @@ struct ServerStats: Sendable, Equatable {
     var totalOut: Int = 0
     var uptime: Double = 0
     var windowRequests: Int = 0
+    var cacheSlots: Int = 0        // 已占用的缓存槽
+    var cacheMaxSlots: Int = 0     // 槽位上限
+    var cacheEvictions: Int = 0
+    var cachedTokensTotal: Int = 0
     // MLX 用统一内存，分配不计入系统 wired，必须读服务进程内部的计数
     var mlxActiveGB: Double = 0     // 模型权重 + KV cache
     var mlxCacheGB: Double = 0      // 分配器缓存，可回收
@@ -122,6 +126,10 @@ enum ServerAPI {
         s.totalOut = j["total_out"] as? Int ?? 0
         s.uptime = j["uptime"] as? Double ?? 0
         s.windowRequests = j["window_requests"] as? Int ?? 0
+        s.cacheSlots = j["cache_slots"] as? Int ?? 0
+        s.cacheMaxSlots = j["cache_max_slots"] as? Int ?? 0
+        s.cacheEvictions = j["cache_evictions"] as? Int ?? 0
+        s.cachedTokensTotal = j["cached_tokens_in_cache"] as? Int ?? 0
         s.mlxActiveGB = j["mlx_active_gb"] as? Double ?? 0
         s.mlxCacheGB = j["mlx_cache_gb"] as? Double ?? 0
         s.mlxPeakGB = j["mlx_peak_gb"] as? Double ?? 0

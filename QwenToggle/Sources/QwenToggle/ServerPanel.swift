@@ -61,6 +61,37 @@ struct ServerPanel: View {
             .background(Color.secondary.opacity(0.07))
             .clipShape(RoundedRectangle(cornerRadius: 6))
 
+            // 槽位占用
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text("缓存槽位")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(s.stats.cacheSlots) / \(s.stats.cacheMaxSlots)")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(slotColor)
+                    if s.stats.cachedTokensTotal > 0 {
+                        Text("· \(s.stats.cachedTokensTotal / 1000)K token")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                // 槽位格子，一眼看出占了几个
+                HStack(spacing: 2) {
+                    ForEach(0..<max(1, s.stats.cacheMaxSlots), id: \.self) { i in
+                        RoundedRectangle(cornerRadius: 1.5)
+                            .fill(i < s.stats.cacheSlots ? slotColor : Color.secondary.opacity(0.15))
+                            .frame(height: 4)
+                    }
+                }
+                if s.stats.cacheEvictions > 0 {
+                    Text("已淘汰 \(s.stats.cacheEvictions) 次，槽位可能不够用")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.orange)
+                }
+            }
+
             HStack(spacing: 10) {
                 Text("累计 \(s.stats.totalRequests) 次请求")
                     .font(.system(size: 9))
@@ -84,6 +115,12 @@ struct ServerPanel: View {
                 .foregroundStyle(.secondary)
             }
         }
+    }
+
+    private var slotColor: Color {
+        guard s.stats.cacheMaxSlots > 0 else { return .secondary }
+        let r = Double(s.stats.cacheSlots) / Double(s.stats.cacheMaxSlots)
+        return r >= 1.0 ? .orange : (r > 0.7 ? .yellow : .green)
     }
 
     private var divider: some View {

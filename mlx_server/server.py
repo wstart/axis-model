@@ -157,7 +157,7 @@ class Engine:
             print(f"[启动] 加载模型 {self.model_path}", flush=True)
             t = time.time()
             self.model, self.tokenizer = load(self.model_path)
-            self.pool = CachePool(self.model, max_slots=8)
+            self.pool = CachePool(self.model, max_slots=16)
             self.loaded_at = time.time()
             print(f"[启动] 加载完成，耗时 {self.loaded_at - t:.1f}s", flush=True)
             # 恢复上次存盘的前缀缓存，省掉重启后的冷启动
@@ -421,6 +421,7 @@ class Handler(BaseHTTPRequestHandler):
             s["cache_hits"] = ps["hits"]
             s["cache_misses"] = ps["misses"]
             s["cache_slots"] = ps["slots"]
+            s["cache_max_slots"] = ps["max_slots"]
             s["cache_evictions"] = ps["evictions"]
             s["sessions"] = ps["sessions"]
             s["model"] = ENGINE.model_id

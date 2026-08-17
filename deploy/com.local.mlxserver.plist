@@ -24,9 +24,10 @@
         <string>/Users/bbc/Library/Caches/QwenToggle/prompt-cache</string>
     </array>
 
-    <!-- 停止时给足时间把缓存写盘（默认 20 秒可能不够） -->
+    <!-- 停止时给足时间把缓存写盘：16 槽满载约 34 GB，
+         按实测 2.14 GB/3.1s 折算需要约 50 秒，留足余量 -->
     <key>ExitTimeOut</key>
-    <integer>90</integer>
+    <integer>300</integer>
 
     <key>WorkingDirectory</key>
     <string>/Users/bbc/Desktop/llm_deepseek/mlx_server</string>
