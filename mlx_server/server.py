@@ -233,8 +233,33 @@ class Engine:
                 ids = self.tokenizer.apply_chat_template(msgs, add_generation_prompt=True)
         if isinstance(ids, str):
             ids = self.tokenizer.encode(ids)
+        ids = list(ids)
         text = self.tokenizer.decode(ids)
-        return text, list(ids)
+
+        # 算出「稳定前缀」的长度：去掉最后一条 user 消息之后的部分。
+        # 缓存必须停在这里，否则会把本轮的提问也缓存进去——
+        # 下一轮换个问题，末尾几十个 token 对不上，而多出的部分又裁不掉，
+        # 结果就是明明只差一点点却要整段重新 prefill。
+        # 不能靠「删掉最后一条 user 消息再渲染」来定位——Qwen 模板会直接抛
+        # "No user query found in messages."。改用占位符：把最后一条 user 的内容
+        # 换成一个独特串重新渲染，两者的分歧点就是本轮提问的起始位置。
+        stable = 0
+        last_user = max((i for i, m in enumerate(msgs) if m["role"] == "user"), default=-1)
+        if last_user >= 0:
+            try:
+                probe = list(msgs)
+                probe[last_user] = {"role": "user", "content": "PROBE"}
+                alt = self.tokenizer.apply_chat_template(probe, **kwargs)
+                if isinstance(alt, str):
+                    alt = self.tokenizer.encode(alt)
+                alt = list(alt)
+                n = 0
+                while n < min(len(ids), len(alt)) and ids[n] == alt[n]:
+                    n += 1
+                stable = n
+            except Exception:
+                stable = 0
+        return text, ids, stable
 
     def sampler(self, body: dict[str, Any]):
         c = self.cfg
@@ -253,7 +278,7 @@ class Engine:
     def _generate_sync(self, body: dict[str, Any]) -> dict[str, Any]:
         """只在工作线程里调用。"""
         req_id = uuid.uuid4().hex
-        rendered, ids = self.render(body)
+        rendered, ids, stable = self.render(body)
         max_tokens = int(body.get("max_tokens") or self.cfg.max_tokens)
 
         t0 = time.time()
@@ -261,20 +286,29 @@ class Engine:
         slot = self.pool.get(session, ids)
         cache, feed_ids, cached_n = slot.prepare(ids)
 
-        # 手动把 prompt 喂完（留最后一个 token 给生成启动），
-        # 然后拍快照。生成结束后恢复，cache 就不会被回复内容污染。
-        snap = None
-        if len(feed_ids) > 1:
-            step = 2048          # 分块，避免一次性 prefill 的内存峰值
-            head = feed_ids[:-1]
-            for i in range(0, len(head), step):
-                self.model(mx.array(head[i:i + step])[None], cache=cache)
+        # 快照必须拍在「稳定前缀」处：系统提示 + 历史对话，不含本轮提问。
+        # 若把本轮提问也留在缓存里，下一轮换个问题末尾就对不上，
+        # 而多出的部分又裁不掉，只能整段重新 prefill——
+        # 这正是「同一目录、槽没满却依然很慢」的原因。
+        step = 2048                                    # 分块，避免 prefill 内存峰值
+        snapped_len = max(cached_n, stable) if stable else len(ids) - 1
+        snapped_len = max(0, min(snapped_len, len(ids) - 1))
+
+        def _prefill(seq: list[int]):
+            for i in range(0, len(seq), step):
+                self.model(mx.array(seq[i:i + step])[None], cache=cache)
                 mx.eval([c.state for c in cache])
-            snap = slot.capture(cache)
-            start_ids = feed_ids[-1:]
-        else:
-            snap = slot.capture(cache)
-            start_ids = feed_ids
+
+        # 第一段：喂到快照点（这部分将被保留复用）
+        if snapped_len > cached_n:
+            _prefill(ids[cached_n:snapped_len])
+        snap = slot.capture(cache)
+
+        # 第二段：喂完本轮提问，留最后一个 token 启动生成
+        tail = ids[snapped_len:-1]
+        if tail:
+            _prefill(tail)
+        start_ids = ids[-1:]
 
         pieces: list[str] = []
         produced: list[int] = []
@@ -295,9 +329,9 @@ class Engine:
                 finish = "max_tokens"
 
         raw = "".join(pieces)
-        # 快照拍在「prompt 少最后一个 token」的位置，记录的序列要与之对应，
-        # 这样下次遇到同样的 prompt，只需重喂最后一个 token。
-        slot.commit_prompt_only(ids[:-1] if len(ids) > 1 else ids, snap)
+        # 退回快照点，并记录与之对应的 token 序列（不含本轮提问与回复），
+        # 下一轮只要系统提示和历史不变，就能直接接上。
+        slot.commit_prompt_only(ids[:snapped_len], snap)
         elapsed = time.time() - t0
 
         blocks, stop = build_content_blocks(raw, self.cfg.include_thinking)
