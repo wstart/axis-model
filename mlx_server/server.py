@@ -157,7 +157,7 @@ class Engine:
             print(f"[启动] 加载模型 {self.model_path}", flush=True)
             t = time.time()
             self.model, self.tokenizer = load(self.model_path)
-            self.pool = CachePool(self.model, max_slots=2)
+            self.pool = CachePool(self.model, max_slots=8)
             self.loaded_at = time.time()
             print(f"[启动] 加载完成，耗时 {self.loaded_at - t:.1f}s", flush=True)
             # 恢复上次存盘的前缀缓存，省掉重启后的冷启动
@@ -174,7 +174,13 @@ class Engine:
         while True:
             task = self._queue.get()
             try:
-                task["result"] = self._generate_sync(task["body"])
+                kind = task.get("kind", "generate")
+                if kind == "save_cache":
+                    # MLX 的 stream 绑在本线程，存盘也必须在这里做，
+                    # 否则会报 "There is no Stream(gpu, N) in current thread"
+                    task["result"] = self.pool.save_all(task["dir"])
+                else:
+                    task["result"] = self._generate_sync(task["body"])
             except Exception as e:
                 import traceback
                 traceback.print_exc()
@@ -189,6 +195,19 @@ class Engine:
         task["done"].wait()
         if task.get("error"):
             raise task["error"]
+        return task["result"]
+
+    def save_cache(self, directory: Path, timeout: float = 120) -> list[str]:
+        """把存盘任务交给工作线程执行。"""
+        if not directory or not self.pool:
+            return ["未配置缓存目录"]
+        task: dict[str, Any] = {"kind": "save_cache", "dir": directory,
+                                "done": threading.Event()}
+        self._queue.put(task)
+        if not task["done"].wait(timeout):
+            return ["保存超时"]
+        if task.get("error"):
+            return [f"保存失败：{task['error']}"]
         return task["result"]
 
     # ---- prompt 构造 ----
@@ -434,7 +453,7 @@ class Handler(BaseHTTPRequestHandler):
             if not ENGINE.cache_dir:
                 self._json({"ok": False, "error": "未指定 --cache-dir"}, 400)
                 return
-            msgs = ENGINE.pool.save_all(ENGINE.cache_dir)
+            msgs = ENGINE.save_cache(ENGINE.cache_dir)
             for m in msgs:
                 print(f"[缓存] 保存 {m}", flush=True)
             self._json({"ok": True, "saved": msgs})
@@ -571,7 +590,7 @@ def main():
     def _on_term(signum, frame):
         if cache_dir and ENGINE and ENGINE.pool:
             print("[退出] 保存前缀缓存…", flush=True)
-            for m in ENGINE.pool.save_all(cache_dir):
+            for m in ENGINE.save_cache(cache_dir, timeout=80):
                 print(f"[缓存] {m}", flush=True)
         print("[退出] 完成", flush=True)
         os._exit(0)

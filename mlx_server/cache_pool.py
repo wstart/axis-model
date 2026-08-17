@@ -24,6 +24,7 @@ class CachePool:
         self.lock = threading.Lock()
         self.slots: "OrderedDict[str, PromptCacheManager]" = OrderedDict()
         self.evictions = 0
+        self.min_prefix = 256   # 太短的前缀不值得复用
         # 探测一次即可，所有槽共享结论
         self._probe = PromptCacheManager(model)
 
@@ -45,14 +46,26 @@ class CachePool:
         key = key or "default"
         with self.lock:
             if prompt_tokens:
+                # 本模型的 ArraysCache 不可裁剪，槽里多出来的部分丢不掉，
+                # 所以只有「槽内容恰好是新 prompt 的前缀」才真能复用；
+                # 否则即便公共前缀很长，拿到手也只能整个重建，等于白选。
                 best, best_len = None, 0
+                longest_common = 0          # 仅用于诊断
                 for k, m in self.slots.items():
                     n = self._common_len(m.tokens, prompt_tokens)
-                    if n > best_len:
+                    longest_common = max(longest_common, n)
+                    if n == len(m.tokens) and n > best_len and n >= self.min_prefix:
                         best, best_len = k, n
-                # 重合够多才算可复用，阈值取 prompt 的一半且不少于 256 token
-                threshold = max(256, len(prompt_tokens) // 2)
-                if best is not None and best_len >= threshold:
+
+                if self.slots:
+                    if best is not None:
+                        print(f"[缓存] 复用 {best[:8]}：接上 {best_len}/{len(prompt_tokens)} token",
+                              flush=True)
+                    else:
+                        print(f"[缓存] 新建槽：最长公共前缀 {longest_common}/{len(prompt_tokens)}"
+                              f"，但槽内容不是它的前缀（多出的部分无法裁剪）", flush=True)
+
+                if best is not None:
                     self.slots.move_to_end(best)
                     return self.slots[best]
 
@@ -65,10 +78,27 @@ class CachePool:
             self.slots[key] = mgr
 
             while len(self.slots) > self.max_slots:
-                old_key, _ = self.slots.popitem(last=False)
-                self.evictions += 1
-                print(f"[缓存] 淘汰槽 {old_key[:8]}（超出 {self.max_slots} 个）", flush=True)
+                self._evict()
             return mgr
+
+    def _evict(self):
+        """淘汰时优先踢掉「从没命中过」的槽。
+
+        纯 LRU 在这里有个坑：Claude Code 的 sdk 子会话负责生成标题，
+        prompt 每次都不同、永远命不中，却每次都要新建槽。若按 LRU 踢队首，
+        很可能把主会话那个正在稳定复用的大槽挤掉，表现就是
+        「第二次很快、第三次又要重新 prefill」。
+
+        排序键：(命中次数, 缓存 token 数, 插入顺序) —— 越小越先被淘汰。
+        """
+        order = {k: i for i, k in enumerate(self.slots)}
+        victim = min(self.slots.items(),
+                     key=lambda kv: (kv[1].hits, kv[1].cached_tokens, order[kv[0]]))[0]
+        m = self.slots.pop(victim)
+        self.evictions += 1
+        print(f"[缓存] 淘汰槽 {victim[:8]}"
+              f"（{m.cached_tokens} token, 命中{m.hits}次；超出 {self.max_slots} 个）",
+              flush=True)
 
     def clear(self):
         with self.lock:
