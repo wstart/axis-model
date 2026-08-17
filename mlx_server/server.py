@@ -37,6 +37,7 @@ from mlx_lm.generate import stream_generate
 from mlx_lm.sample_utils import make_sampler
 
 from cache_manager import PromptCacheManager
+from cache_pool import CachePool
 from protocol import (
     to_chat_messages, to_template_tools, build_content_blocks,
     split_thinking, parse_tool_calls, strip_tool_calls,
@@ -136,7 +137,7 @@ class Engine:
         self.loaded_at: float | None = None
         self.model = None
         self.tokenizer = None
-        self.cache: PromptCacheManager | None = None
+        self.pool: CachePool | None = None
 
         self._queue: "queue.Queue[dict[str, Any]]" = queue.Queue()
         self._ready = threading.Event()
@@ -153,7 +154,7 @@ class Engine:
             print(f"[启动] 加载模型 {self.model_path}", flush=True)
             t = time.time()
             self.model, self.tokenizer = load(self.model_path)
-            self.cache = PromptCacheManager(self.model)
+            self.pool = CachePool(self.model, max_slots=2)
             self.loaded_at = time.time()
             print(f"[启动] 加载完成，耗时 {self.loaded_at - t:.1f}s", flush=True)
         except Exception as e:
@@ -230,7 +231,9 @@ class Engine:
         max_tokens = int(body.get("max_tokens") or self.cfg.max_tokens)
 
         t0 = time.time()
-        cache, feed_ids, cached_n = self.cache.prepare(ids)
+        session = body.get("_session") or "default"
+        slot = self.pool.get(session)
+        cache, feed_ids, cached_n = slot.prepare(ids)
 
         # 手动把 prompt 喂完（留最后一个 token 给生成启动），
         # 然后拍快照。生成结束后恢复，cache 就不会被回复内容污染。
@@ -241,10 +244,10 @@ class Engine:
             for i in range(0, len(head), step):
                 self.model(mx.array(head[i:i + step])[None], cache=cache)
                 mx.eval([c.state for c in cache])
-            snap = self.cache.capture(cache)
+            snap = slot.capture(cache)
             start_ids = feed_ids[-1:]
         else:
-            snap = self.cache.capture(cache)
+            snap = slot.capture(cache)
             start_ids = feed_ids
 
         pieces: list[str] = []
@@ -268,7 +271,7 @@ class Engine:
         raw = "".join(pieces)
         # 快照拍在「prompt 少最后一个 token」的位置，记录的序列要与之对应，
         # 这样下次遇到同样的 prompt，只需重喂最后一个 token。
-        self.cache.commit_prompt_only(ids[:-1] if len(ids) > 1 else ids, snap)
+        slot.commit_prompt_only(ids[:-1] if len(ids) > 1 else ids, snap)
         elapsed = time.time() - t0
 
         blocks, stop = build_content_blocks(raw, self.cfg.include_thinking)
@@ -299,7 +302,7 @@ class Engine:
                 "top_k": body.get("top_k", self.cfg.top_k),
             },
         })
-        print(f"[请求] in={in_tok} (缓存{cached_n}) out={out_tok} "
+        print(f"[请求] {session[:8]} in={in_tok} (缓存{cached_n}) out={out_tok} "
               f"{elapsed:.1f}s {out_tok/elapsed if elapsed else 0:.1f}tok/s stop={stop}",
               flush=True)
 
@@ -341,6 +344,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _session_key(self) -> str:
+        """取会话标识，优先用 Claude Code 的专用头。"""
+        h = self.headers.get("x-claude-code-session-id")
+        if h:
+            return h
+        # 退路：metadata.user_id 里也带 session_id
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            n = 0
+        for k in ("x-session-id", "x-request-id"):
+            v = self.headers.get(k)
+            if v:
+                return v
+        return "default"
+
     def _body(self) -> dict[str, Any]:
         n = int(self.headers.get("Content-Length", 0))
         if not n:
@@ -371,9 +390,13 @@ class Handler(BaseHTTPRequestHandler):
             }]})
         elif path == "/stats":
             s = ENGINE.stats.snapshot()
-            s["cached_tokens_in_cache"] = ENGINE.cache.cached_tokens
-            s["cache_hits"] = ENGINE.cache.hits
-            s["cache_misses"] = ENGINE.cache.misses
+            ps = ENGINE.pool.stats()
+            s["cached_tokens_in_cache"] = ps["cached_tokens_total"]
+            s["cache_hits"] = ps["hits"]
+            s["cache_misses"] = ps["misses"]
+            s["cache_slots"] = ps["slots"]
+            s["cache_evictions"] = ps["evictions"]
+            s["sessions"] = ps["sessions"]
             s["model"] = ENGINE.model_id
             s.update(memory_stats())
             self._json(s)
@@ -401,7 +424,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/cache/clear":
-            ENGINE.cache.invalidate()
+            ENGINE.pool.clear()
             print("[缓存] 已清空", flush=True)
             self._json({"ok": True})
             return
@@ -409,6 +432,10 @@ class Handler(BaseHTTPRequestHandler):
         if path not in ("/v1/messages", "/v1/chat/completions"):
             self._json({"error": f"未知路径 {path}"}, 404)
             return
+
+        # Claude Code 会为主会话和 sdk 子会话分别开 session，
+        # 各自 prompt 不同，必须分槽缓存，否则互相冲掉。
+        body["_session"] = self._session_key()
 
         try:
             if body.get("stream"):
