@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import queue
+import signal
 import sys
 import threading
 import time
@@ -129,7 +130,9 @@ class Engine:
     否则换线程会报 "There is no Stream(gpu, N) in current thread"。
     这里用一个专用工作线程 + 任务队列来保证这一点（顺带也实现了串行）。"""
 
-    def __init__(self, model_path: str, model_id: str, ctx_dir: Path | None):
+    def __init__(self, model_path: str, model_id: str, ctx_dir: Path | None,
+                 cache_dir: Path | None = None):
+        self.cache_dir = cache_dir
         self.model_path = model_path
         self.model_id = model_id
         self.cfg = Config()
@@ -157,6 +160,10 @@ class Engine:
             self.pool = CachePool(self.model, max_slots=2)
             self.loaded_at = time.time()
             print(f"[启动] 加载完成，耗时 {self.loaded_at - t:.1f}s", flush=True)
+            # 恢复上次存盘的前缀缓存，省掉重启后的冷启动
+            if self.cache_dir:
+                for m in self.pool.load_all(self.cache_dir):
+                    print(f"[缓存] 恢复 {m}", flush=True)
         except Exception as e:
             self._load_error = e
         finally:
@@ -423,6 +430,16 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "changed": changed, "config": ENGINE.cfg.as_dict()})
             return
 
+        if path == "/cache/save":
+            if not ENGINE.cache_dir:
+                self._json({"ok": False, "error": "未指定 --cache-dir"}, 400)
+                return
+            msgs = ENGINE.pool.save_all(ENGINE.cache_dir)
+            for m in msgs:
+                print(f"[缓存] 保存 {m}", flush=True)
+            self._json({"ok": True, "saved": msgs})
+            return
+
         if path == "/cache/clear":
             ENGINE.pool.clear()
             print("[缓存] 已清空", flush=True)
@@ -543,10 +560,24 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=1234)
     ap.add_argument("--context-dir", default="", help="完整上下文落盘目录，留空则只存内存")
+    ap.add_argument("--cache-dir", default="", help="前缀缓存存盘目录，留空则不持久化")
     args = ap.parse_args()
 
     ctx_dir = Path(args.context_dir).expanduser() if args.context_dir else None
-    ENGINE = Engine(args.model, args.model_id, ctx_dir)
+    cache_dir = Path(args.cache_dir).expanduser() if args.cache_dir else None
+    ENGINE = Engine(args.model, args.model_id, ctx_dir, cache_dir)
+
+    # launchd 停服务发的是 SIGTERM，借机把缓存存盘，下次启动直接接上
+    def _on_term(signum, frame):
+        if cache_dir and ENGINE and ENGINE.pool:
+            print("[退出] 保存前缀缓存…", flush=True)
+            for m in ENGINE.pool.save_all(cache_dir):
+                print(f"[缓存] {m}", flush=True)
+        print("[退出] 完成", flush=True)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, _on_term)
+    signal.signal(signal.SIGINT, _on_term)
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     print(f"[就绪] http://{args.host}:{args.port}  模型名={args.model_id}", flush=True)

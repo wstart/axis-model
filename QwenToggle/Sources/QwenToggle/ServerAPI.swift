@@ -154,6 +154,11 @@ enum ServerAPI {
         post("/cache/clear", [:])?["ok"] as? Bool ?? false
     }
 
+    /// 把前缀缓存写盘，重启后可直接恢复
+    static func saveCache() -> Bool {
+        post("/cache/save", [:], timeout: 120)?["ok"] as? Bool ?? false
+    }
+
     static func contexts() -> [RequestSummary] {
         guard let j = get("/contexts", timeout: 5),
               let arr = j["contexts"] as? [[String: Any]] else { return [] }

@@ -33,11 +33,46 @@ final class MLXServerController: ObservableObject {
 
     // MARK: - 启停
 
+    /// 服务由 launchd 托管（KeepAlive），直接 kill 会被立刻拉起，
+    /// 所以启停必须走 launchctl，否则按钮看起来「没反应」。
+    static let plistPath = "\(NSHomeDirectory())/Library/LaunchAgents/com.local.mlxserver.plist"
+
+    private var managedByLaunchd: Bool {
+        FileManager.default.fileExists(atPath: Self.plistPath)
+    }
+
+    @discardableResult
+    private func launchctl(_ args: [String]) -> Bool {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        p.arguments = args
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return false }
+        p.waitUntilExit()
+        return p.terminationStatus == 0
+    }
+
     func start() {
         guard !running, !starting else { return }
         starting = true
         lastError = nil
         startedAt = Date()
+
+        if managedByLaunchd {
+            log.log(.info, "通过 launchctl 启动服务…", detail: Self.plistPath)
+            Task.detached(priority: .userInitiated) {
+                let ok = await MainActor.run { self.launchctl(["load", Self.plistPath]) }
+                if !ok {
+                    await MainActor.run {
+                        // 已经加载过时 load 会失败，用 kickstart 拉起
+                        _ = self.launchctl(["kickstart", "-k", "gui/\(getuid())/com.local.mlxserver"])
+                    }
+                }
+            }
+            return
+        }
+
         log.log(.info, "启动 MLX 推理服务…",
                 detail: "模型: \(Target.modelPath)\n端口: \(Target.port)")
 
@@ -100,13 +135,33 @@ final class MLXServerController: ObservableObject {
     }
 
     func stop() {
+        if managedByLaunchd {
+            log.log(.info, "通过 launchctl 停止服务（缓存会先写盘，可能要几十秒）")
+            starting = false
+            Task.detached(priority: .userInitiated) {
+                await MainActor.run { _ = self.launchctl(["unload", Self.plistPath]) }
+                await MainActor.run { self.running = false }
+            }
+            return
+        }
         log.log(.info, "停止 MLX 推理服务")
         process?.terminate()
         process = nil
         running = false
         starting = false
-        // 兜底：外部启动的实例用端口杀
         killByPort()
+    }
+
+    /// 手动把当前前缀缓存写盘，不用停服务
+    func saveCache() {
+        log.log(.info, "保存前缀缓存…")
+        Task.detached(priority: .userInitiated) {
+            let ok = ServerAPI.saveCache()
+            await MainActor.run { [weak self] in
+                self?.log.log(ok ? .success : .warn,
+                              ok ? "前缀缓存已写盘" : "保存失败（服务可能未运行）")
+            }
+        }
     }
 
     private func killByPort() {

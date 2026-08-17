@@ -19,7 +19,14 @@
         <string>1234</string>
         <string>--context-dir</string>
         <string>/Users/bbc/Library/Logs/QwenToggle/contexts</string>
+        <!-- 前缀缓存存盘，重启后直接接上，省掉几分钟冷启动 -->
+        <string>--cache-dir</string>
+        <string>/Users/bbc/Library/Caches/QwenToggle/prompt-cache</string>
     </array>
+
+    <!-- 停止时给足时间把缓存写盘（默认 20 秒可能不够） -->
+    <key>ExitTimeOut</key>
+    <integer>90</integer>
 
     <key>WorkingDirectory</key>
     <string>/Users/bbc/Desktop/llm_deepseek/mlx_server</string>

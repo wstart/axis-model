@@ -161,6 +161,7 @@ struct SettingsView: View {
                         draft.minP = 0; draft.repetitionPenalty = 1.05
                     }
                     Spacer()
+                    Button("保存缓存到磁盘") { s.saveCache() }
                     Button("清空前缀缓存") { s.clearCache() }
                     Button("应用") { s.apply(draft) }
                         .buttonStyle(.borderedProminent)
