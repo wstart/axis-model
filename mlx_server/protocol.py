@@ -50,8 +50,12 @@ def _text_of(content: Any) -> str:
     return "\n".join(p for p in parts if p)
 
 
-def to_chat_messages(body: dict[str, Any]) -> list[dict[str, str]]:
-    """构造出可交给 tokenizer.apply_chat_template 的 messages。"""
+def to_chat_messages(body: dict[str, Any], memory: Any = None) -> list[dict[str, str]]:
+    """构造出可交给 tokenizer.apply_chat_template 的 messages。
+
+    memory 是 ReplyMemory：遇到本服务上一轮生成的 assistant 消息时，
+    用当初的原始输出还原，保证 token 与生成时一致、历史缓存能接上。
+    """
     msgs: list[dict[str, str]] = []
 
     sys_text = _text_of(body.get("system"))
@@ -76,7 +80,10 @@ def to_chat_messages(body: dict[str, Any]) -> list[dict[str, str]]:
                 carry = []
             msgs.append({"role": "user", "content": text})
         elif role == "assistant":
-            msgs.append({"role": "assistant", "content": text})
+            # 优先还原成当初生成的原文，否则由结构化内容拼回来的文本
+            # 会和生成时的 token 对不上，历史缓存就在这里断掉。
+            original = memory.recall(m.get("content")) if memory else None
+            msgs.append({"role": "assistant", "content": original or text})
 
     if carry:
         # 末尾还剩，附到最后一条 user；没有就单独成一条

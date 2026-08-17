@@ -39,6 +39,7 @@ from mlx_lm.sample_utils import make_sampler
 
 from cache_manager import PromptCacheManager
 from cache_pool import CachePool
+from reply_memory import ReplyMemory
 from protocol import (
     to_chat_messages, to_template_tools, build_content_blocks,
     split_thinking, parse_tool_calls, strip_tool_calls,
@@ -142,6 +143,7 @@ class Engine:
         self.tokenizer = None
         self.pool: CachePool | None = None
         self._warmup_state: dict[str, Any] | None = None
+        self.memory = ReplyMemory()
 
         self._queue: "queue.Queue[dict[str, Any]]" = queue.Queue()
         self._ready = threading.Event()
@@ -295,7 +297,7 @@ class Engine:
     # ---- prompt 构造 ----
 
     def render(self, body: dict[str, Any]) -> tuple[str, list[int]]:
-        msgs = to_chat_messages(body)
+        msgs = to_chat_messages(body, self.memory)
         tools = to_template_tools(body.get("tools"))
         kwargs: dict[str, Any] = {"add_generation_prompt": True}
         if tools:
@@ -417,6 +419,7 @@ class Engine:
         elapsed = time.time() - t0
 
         blocks, stop = build_content_blocks(raw, self.cfg.include_thinking)
+        self.memory.remember(blocks, raw)
         if finish == "max_tokens" and stop != "tool_use":
             stop = "max_tokens"
 
@@ -540,6 +543,7 @@ class Handler(BaseHTTPRequestHandler):
             s["cache_max_slots"] = ps["max_slots"]
             s["cache_base_tokens"] = ENGINE.pool.base_total()
             s["cache_bases"] = len(ENGINE.pool.base_keys())
+            s.update(ENGINE.memory.stats())
             s["cache_evictions"] = ps["evictions"]
             s["sessions"] = ps["sessions"]
             s["model"] = ENGINE.model_id
