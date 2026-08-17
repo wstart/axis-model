@@ -1,0 +1,22 @@
+# 用户补丁层：在所有 bundle 层之后应用。
+# 这里把 llm-deepseek 指向本机的 MLX 推理服务（Qwen3.8 27B），
+# 服务同时提供 Anthropic 与 OpenAI 两套协议，dsh 走后者的 /chat/completions。
+- id: llm-deepseek
+  config:
+    # 本地服务；provider 会在其后拼接 /chat/completions
+    baseURL: http://127.0.0.1:1234
+    # 本地服务不校验凭据，但 provider 要求有值，否则报 MISSING_CREDENTIAL
+    apiKeyEnv: DEEPSEEK_API_KEY
+    # 关掉思考：实测同一问题 47→2 token、2.8→0.4 秒，答案一致，
+    # 工具调用正确性也不受影响
+    thinking: disabled
+    reasoningEffort: 'off'
+    maxTokens: 4096
+    defaultContextWindow: 262144
+    # 默认目录只有 V4 Flash / V4 Pro，必须把本地模型登记进来才可选
+    models:
+      - id: qwen38
+        name: Qwen3.8 27B (MLX oQ4, 本地)
+        description: 本机 MLX 推理服务，前缀缓存 + base 预热
+        contextWindow: 262144
+        maxTokens: 4096

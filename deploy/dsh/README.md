@@ -1,0 +1,62 @@
+# dsh (DeepSeek Harness) 接入本地模型
+
+## 安装
+
+```bash
+npm install -g @deepseek-ai/dsh@latest      # 当前 0.1.0-rc.6
+```
+
+注意：`npx @deepseek-ai/dsh --help` 会报 `command not found`——
+包的 bin 名是 `dsh`（指向 lib/bin.js），npx 临时环境里软链建不全。
+全局装一次就有稳定入口。
+
+## 配置
+
+把 `cordis.patch.yml` 放到要用的 profile 下：
+
+```bash
+cp cordis.patch.yml ~/.dsh/profiles/web/
+cp cordis.patch.yml ~/.dsh/profiles/headless/
+```
+
+profile 之间配置不共享，每个都要放一份。
+只改 `cordis.patch.yml`（用户补丁层），不要动 `cordis.yml`。
+
+两个从源码读出、文档未写的要点：
+
+- `models` 必须显式登记本地模型，否则目录里只有 DeepSeek 官方的
+  V4 Flash / V4 Pro，上层根本选不到 `qwen38`。
+- `apiKeyEnv` 填的是**环境变量名**而非密钥本身。缺失时报
+  `MISSING_CREDENTIAL`，且在请求时才失败、不在加载时，
+  容易误以为配置已生效。
+
+## 使用
+
+```bash
+export DEEPSEEK_API_KEY=dummy      # 本地服务不校验，但必须有值
+
+dsh web                            # Web UI, http://127.0.0.1:3080
+dsh --profile headless "任务"      # 跑完即退
+dsh --profile tui                  # 终端界面
+dsh --profile web --dump-config    # 检查配置是否正确合成
+```
+
+## 协议差异
+
+dsh 走 OpenAI 兼容协议 `POST {baseURL}/chat/completions`，
+与 Claude Code 的 Anthropic `/v1/messages` 不同：
+
+|      | Claude Code    | dsh                      |
+|------|----------------|--------------------------|
+| 端点 | /v1/messages   | {base}/chat/completions  |
+| 流式 | 可选           | 强制（类型写死 true）    |
+| 工具结果 | tool_result 块 | role:"tool" + tool_call_id |
+| 思考 | —              | 顶层 thinking:{type}     |
+
+服务端 `openai_compat.py` 做双向翻译，两种客户端共用同一套
+前缀缓存、base 预热与回复记忆。
+
+## 注意
+
+dsh 的系统提示与工具集和 Claude Code 不同，会各占一个缓存槽，
+首次请求需建一次缓存（有 base 时约 40 秒）。16 个槽位足够共存。
