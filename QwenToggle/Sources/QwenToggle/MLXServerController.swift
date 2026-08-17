@@ -12,6 +12,9 @@ final class MLXServerController: ObservableObject {
     @Published var contexts: [RequestSummary] = []
     @Published var lastError: String?
     @Published var modelLoadSeconds: Double?
+    @Published var models: [AvailableModel] = []
+    @Published var currentModel: String = ""
+    @Published var switching = false
 
     private var process: Process?
     private var timer: Timer?
@@ -209,6 +212,35 @@ final class MLXServerController: ObservableObject {
                 self.running = ok
                 if let s { self.stats = s }
                 if let c, c != self.config { self.config = c }
+                if self.models.isEmpty && ok { self.refreshModels() }
+            }
+        }
+    }
+
+    func refreshModels() {
+        Task.detached(priority: .utility) {
+            let (cur, list) = ServerAPI.availableModels()
+            await MainActor.run { [weak self] in
+                self?.currentModel = cur
+                if self?.models != list { self?.models = list }
+            }
+        }
+    }
+
+    /// 手工切换模型。缓存会清空，首次请求需重建。
+    func switchTo(_ m: AvailableModel) {
+        guard !switching else { return }
+        switching = true
+        log.log(.info, "切换模型 → \(m.id)",
+                detail: "\(m.path)\n约 \(String(format: "%.1f", m.sizeGB)) GB；切换后缓存清空，首次请求需重建")
+        Task.detached(priority: .userInitiated) {
+            let msg = ServerAPI.switchModel(m)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.switching = false
+                let ok = !msg.contains("失败") && !msg.contains("超时")
+                self.log.log(ok ? .success : .error, msg)
+                self.refreshModels()
             }
         }
     }

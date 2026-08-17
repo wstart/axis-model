@@ -31,6 +31,7 @@ struct ServerPanel: View {
             }
 
             if s.running {
+                modelPicker
                 metrics
             }
         }
@@ -42,6 +43,44 @@ struct ServerPanel: View {
         var parts = [Target.displayName]
         if !s.config.enableThinking { parts.append("思考已关") }
         return parts.joined(separator: " · ")
+    }
+
+    // 模型选择：手工切换，切换会清空缓存
+    private var modelPicker: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "shippingbox")
+                .font(.system(size: 9))
+                .foregroundStyle(.secondary)
+            if s.switching {
+                Text("切换中…").font(.system(size: 11)).foregroundStyle(.orange)
+                ProgressView().controlSize(.small)
+            } else if s.models.isEmpty {
+                Text(s.currentModel.isEmpty ? "—" : s.currentModel)
+                    .font(.system(size: 11)).lineLimit(1)
+            } else {
+                Menu {
+                    ForEach(s.models) { m in
+                        Button {
+                            if m.id != s.currentModel { s.switchTo(m) }
+                        } label: {
+                            HStack {
+                                if m.id == s.currentModel { Image(systemName: "checkmark") }
+                                Text("\(m.id)  ·  \(String(format: "%.1f", m.sizeGB))GB")
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("刷新列表") { s.refreshModels() }
+                } label: {
+                    Text(s.currentModel.isEmpty ? "选择模型" : s.currentModel)
+                        .font(.system(size: 11))
+                        .lineLimit(1)
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            Spacer()
+        }
     }
 
     // 指标区

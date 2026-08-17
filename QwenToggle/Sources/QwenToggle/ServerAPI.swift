@@ -51,6 +51,13 @@ struct SamplingConfig: Sendable, Equatable {
     }
 }
 
+/// 可切换的本地模型
+struct AvailableModel: Identifiable, Sendable, Equatable {
+    let id: String
+    let path: String
+    let sizeGB: Double
+}
+
 /// 一次请求的摘要
 struct RequestSummary: Identifiable, Sendable, Equatable {
     let id: String
@@ -165,6 +172,23 @@ enum ServerAPI {
     /// 把前缀缓存写盘，重启后可直接恢复
     static func saveCache() -> Bool {
         post("/cache/save", [:], timeout: 120)?["ok"] as? Bool ?? false
+    }
+
+    /// 扫描到的可用模型 + 当前在用的
+    static func availableModels() -> (current: String, models: [AvailableModel]) {
+        guard let j = get("/models/available", timeout: 5) else { return ("", []) }
+        let cur = j["current"] as? String ?? ""
+        let arr = (j["models"] as? [[String: Any]]) ?? []
+        return (cur, arr.compactMap { d in
+            guard let id = d["id"] as? String, let p = d["path"] as? String else { return nil }
+            return AvailableModel(id: id, path: p, sizeGB: d["size_gb"] as? Double ?? 0)
+        })
+    }
+
+    /// 切换模型。加载要几十秒，超时给足。
+    static func switchModel(_ m: AvailableModel) -> String {
+        let j = post("/model/switch", ["path": m.path, "model_id": m.id], timeout: 600)
+        return (j?["message"] as? String) ?? "切换失败（无响应）"
     }
 
     static func contexts() -> [RequestSummary] {

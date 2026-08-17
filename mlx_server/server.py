@@ -83,6 +83,30 @@ def memory_stats() -> dict[str, Any]:
     return out
 
 
+def discover_models(roots: list[str]) -> list[dict[str, Any]]:
+    """扫描目录，找出可用的 MLX 模型（有 config.json + safetensors 即算）。"""
+    found: list[dict[str, Any]] = []
+    for root in roots:
+        rp = Path(root).expanduser()
+        if not rp.is_dir():
+            continue
+        for d in sorted(rp.iterdir()):
+            if not d.is_dir():
+                continue
+            if not (d / "config.json").exists():
+                continue
+            shards = list(d.glob("*.safetensors"))
+            if not shards:
+                continue
+            # 还在下载的跳过
+            if list(d.glob("*.aria2")) or list(d.glob("*.incomplete")):
+                continue
+            size = sum(f.stat().st_size for f in shards)
+            found.append({"id": d.name, "path": str(d),
+                          "size_gb": round(size / 1e9, 1)})
+    return found
+
+
 # ---------------- 可调参数 ----------------
 
 class Config:
@@ -100,6 +124,7 @@ class Config:
         # 默认关闭思考：实测同样问题 47tok/2.8s → 2tok/0.4s，答案一致，
         # 工具调用正确性也不受影响。复杂推理任务可随时打开。
         self.enable_thinking = False
+        self.speculative = True   # 有草稿模型时启用推测解码
 
     def as_dict(self) -> dict[str, Any]:
         return {k: v for k, v in self.__dict__.items()}
@@ -133,7 +158,9 @@ class Engine:
     这里用一个专用工作线程 + 任务队列来保证这一点（顺带也实现了串行）。"""
 
     def __init__(self, model_path: str, model_id: str, ctx_dir: Path | None,
-                 cache_dir: Path | None = None):
+                 cache_dir: Path | None = None, draft_path: str = ""):
+        self.draft_path = draft_path
+        self.draft_model = None
         self.cache_dir = cache_dir
         self.model_path = model_path
         self.model_id = model_id
@@ -164,6 +191,17 @@ class Engine:
             self.pool = CachePool(self.model, max_slots=16)
             self.loaded_at = time.time()
             print(f"[启动] 加载完成，耗时 {self.loaded_at - t:.1f}s", flush=True)
+            # MTP 草稿模型：推测解码，用小头预测多个 token 再由主模型一次校验，
+            # 命中的部分直接跳过，等效于提高生成速度。
+            if self.draft_path:
+                try:
+                    td = time.time()
+                    self.draft_model, _ = load(self.draft_path)
+                    print(f"[启动] 草稿模型就绪（推测解码），耗时 {time.time()-td:.1f}s",
+                          flush=True)
+                except Exception as e:
+                    print(f"[警告] 草稿模型加载失败，退回普通解码：{e}", flush=True)
+                    self.draft_model = None
             # 恢复上次存盘的前缀缓存，省掉重启后的冷启动
             if self.cache_dir:
                 for m in self.pool.load_all(self.cache_dir):
@@ -191,6 +229,8 @@ class Engine:
                     task["result"] = self.pool.save_all(task["dir"])
                 elif kind == "warmup_base":
                     task["result"] = self._warmup_base_sync()
+                elif kind == "switch_model":
+                    task["result"] = self._switch_model_sync(task["path"], task["id"])
                 else:
                     task["result"] = self._generate_sync(task["body"])
             except Exception as e:
@@ -207,6 +247,54 @@ class Engine:
         task["done"].wait()
         if task.get("error"):
             raise task["error"]
+        return task["result"]
+
+    def _switch_model_sync(self, path: str, model_id: str) -> str:
+        """在工作线程里换模型。
+
+        必须在这里做：MLX 的 stream 绑定线程，模型对象也一样。
+        换模型意味着旧的 KV 缓存全部作废（不同权重算出的 KV 不通用），
+        所以连同缓存池一起重建。
+        """
+        import gc
+        p = Path(path).expanduser()
+        if not p.exists():
+            return f"路径不存在：{p}"
+
+        old_id = self.model_id
+        t = time.time()
+        # 先放掉旧模型，避免两份权重同时占内存
+        self.model = None
+        self.tokenizer = None
+        self.pool = None
+        self._warmup_state = None
+        gc.collect()
+        try:
+            mx.clear_cache()
+        except Exception:
+            pass
+
+        try:
+            self.model, self.tokenizer = load(str(p))
+        except Exception as e:
+            return f"加载失败：{e}"
+
+        self.model_path = str(p)
+        self.model_id = model_id or p.name
+        self.pool = CachePool(self.model, max_slots=16)
+        self.memory = ReplyMemory()
+        self.stats = Stats(context_dir=self.stats.context_dir)
+        print(f"[切换] {old_id} → {self.model_id}，耗时 {time.time() - t:.1f}s", flush=True)
+        return f"已切换到 {self.model_id}（{time.time() - t:.1f}s）；缓存已清空，首次请求需重建"
+
+    def switch_model(self, path: str, model_id: str, timeout: float = 600) -> str:
+        task: dict[str, Any] = {"kind": "switch_model", "path": path,
+                                "id": model_id, "done": threading.Event()}
+        self._queue.put(task)
+        if not task["done"].wait(timeout):
+            return "切换超时"
+        if task.get("error"):
+            return f"切换失败：{task['error']}"
         return task["result"]
 
     def _warmup_base_sync(self) -> str:
@@ -400,12 +488,19 @@ class Engine:
         finish = "end_turn"
 
         sampler = self.sampler(body)
+        gen_kwargs: dict[str, Any] = {
+            "prompt": mx.array(start_ids),
+            "max_tokens": max_tokens,
+            "sampler": sampler,
+            "prompt_cache": cache,
+        }
+        # 开启推测解码需要主模型与草稿模型共用同一份 cache 结构，
+        # mlx-lm 内部会自行管理；这里只在草稿可用且配置打开时启用。
+        if self.draft_model is not None and self.cfg.speculative:
+            gen_kwargs["draft_model"] = self.draft_model
+
         for resp in stream_generate(
-            self.model, self.tokenizer,
-            prompt=mx.array(start_ids),
-            max_tokens=max_tokens,
-            sampler=sampler,
-            prompt_cache=cache,
+            self.model, self.tokenizer, **gen_kwargs
         ):
             pieces.append(resp.text)
             if resp.token is not None:
@@ -472,6 +567,7 @@ class Engine:
 # ---------------- HTTP ----------------
 
 ENGINE: Engine | None = None
+MODEL_ROOTS: list[str] = ["~/Desktop/model"]
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -544,12 +640,17 @@ class Handler(BaseHTTPRequestHandler):
             s["cache_max_slots"] = ps["max_slots"]
             s["cache_base_tokens"] = ENGINE.pool.base_total()
             s["cache_bases"] = len(ENGINE.pool.base_keys())
+            s["speculative"] = bool(ENGINE.draft_model and ENGINE.cfg.speculative)
             s.update(ENGINE.memory.stats())
             s["cache_evictions"] = ps["evictions"]
             s["sessions"] = ps["sessions"]
             s["model"] = ENGINE.model_id
             s.update(memory_stats())
             self._json(s)
+        elif path == "/models/available":
+            cur = ENGINE.model_id
+            self._json({"current": cur, "current_path": ENGINE.model_path,
+                        "models": discover_models(MODEL_ROOTS)})
         elif path == "/config":
             self._json(ENGINE.cfg.as_dict())
         elif path == "/contexts":
@@ -571,6 +672,24 @@ class Handler(BaseHTTPRequestHandler):
             for c in changed:
                 print(f"[配置] {c}", flush=True)
             self._json({"ok": True, "changed": changed, "config": ENGINE.cfg.as_dict()})
+            return
+
+        if path == "/model/switch":
+            target = body.get("path") or ""
+            mid = body.get("model_id") or ""
+            if not target:
+                # 只给 id 时在已发现的模型里查
+                want = body.get("id") or ""
+                for m in discover_models(MODEL_ROOTS):
+                    if m["id"] == want:
+                        target, mid = m["path"], want
+                        break
+            if not target:
+                self._json({"ok": False, "error": "需要 path 或已知的 id"}, 400)
+                return
+            msg = ENGINE.switch_model(target, mid)
+            self._json({"ok": "失败" not in msg and "超时" not in msg,
+                        "message": msg, "model": ENGINE.model_id})
             return
 
         if path == "/cache/warmup":
@@ -791,11 +910,18 @@ def main():
     ap.add_argument("--port", type=int, default=1234)
     ap.add_argument("--context-dir", default="", help="完整上下文落盘目录，留空则只存内存")
     ap.add_argument("--cache-dir", default="", help="前缀缓存存盘目录，留空则不持久化")
+    ap.add_argument("--model-root", action="append", default=[],
+                    help="扫描可切换模型的目录，可重复")
+    ap.add_argument("--draft-model", default="",
+                    help="MTP 草稿模型目录，用于推测解码加速")
     args = ap.parse_args()
 
+    if args.model_root:
+        MODEL_ROOTS[:] = args.model_root
     ctx_dir = Path(args.context_dir).expanduser() if args.context_dir else None
     cache_dir = Path(args.cache_dir).expanduser() if args.cache_dir else None
-    ENGINE = Engine(args.model, args.model_id, ctx_dir, cache_dir)
+    ENGINE = Engine(args.model, args.model_id, ctx_dir, cache_dir,
+                    draft_path=str(Path(args.draft_model).expanduser()) if args.draft_model else '')
 
     # launchd 停服务发的是 SIGTERM，借机把缓存存盘，下次启动直接接上
     def _on_term(signum, frame):
