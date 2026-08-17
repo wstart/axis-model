@@ -14,6 +14,12 @@ struct ServerStats: Sendable, Equatable {
     var totalOut: Int = 0
     var uptime: Double = 0
     var windowRequests: Int = 0
+    // MLX 用统一内存，分配不计入系统 wired，必须读服务进程内部的计数
+    var mlxActiveGB: Double = 0     // 模型权重 + KV cache
+    var mlxCacheGB: Double = 0      // 分配器缓存，可回收
+    var mlxPeakGB: Double = 0       // 历史峰值
+    var processRssGB: Double = 0
+    var systemTotalGB: Double = 0
 }
 
 struct SamplingConfig: Sendable, Equatable {
@@ -116,6 +122,11 @@ enum ServerAPI {
         s.totalOut = j["total_out"] as? Int ?? 0
         s.uptime = j["uptime"] as? Double ?? 0
         s.windowRequests = j["window_requests"] as? Int ?? 0
+        s.mlxActiveGB = j["mlx_active_gb"] as? Double ?? 0
+        s.mlxCacheGB = j["mlx_cache_gb"] as? Double ?? 0
+        s.mlxPeakGB = j["mlx_peak_gb"] as? Double ?? 0
+        s.processRssGB = j["process_rss_gb"] as? Double ?? 0
+        s.systemTotalGB = j["system_total_gb"] as? Double ?? 0
         return s
     }
 

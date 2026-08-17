@@ -238,11 +238,16 @@ struct MenuView: View {
     private var memoryRow: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text("内存占用")
+                Text(s.running ? "模型内存" : "系统 wired")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+                if s.running && s.stats.mlxCacheGB > 0.1 {
+                    Text("+\(String(format: "%.1f", s.stats.mlxCacheGB))G 可回收")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                }
                 Spacer()
-                Text(String(format: "%.1f / %.0f GB", c.wiredGB, c.totalGB))
+                Text(memText)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
             }
@@ -258,7 +263,21 @@ struct MenuView: View {
         }
     }
 
+    /// 服务在跑时显示 MLX 的真实占用；否则退回系统 wired。
+    /// 系统 wired 不反映 MLX 的统一内存分配，只能当粗略参考。
+    private var memText: String {
+        if s.running, s.stats.mlxActiveGB > 0 {
+            let total = s.stats.systemTotalGB > 0 ? s.stats.systemTotalGB : c.totalGB
+            return String(format: "%.1f / %.0f GB", s.stats.mlxActiveGB, total)
+        }
+        return String(format: "%.1f / %.0f GB", c.wiredGB, c.totalGB)
+    }
+
     private var ratio: Double {
+        if s.running, s.stats.mlxActiveGB > 0 {
+            let total = s.stats.systemTotalGB > 0 ? s.stats.systemTotalGB : c.totalGB
+            return total > 0 ? min(1, s.stats.mlxActiveGB / total) : 0
+        }
         guard c.totalGB > 0 else { return 0 }
         return min(1, c.wiredGB / c.totalGB)
     }

@@ -21,7 +21,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
+import sys
 import threading
 import time
 import uuid
@@ -40,6 +42,41 @@ from protocol import (
     split_thinking, parse_tool_calls, strip_tool_calls,
 )
 from stats import Stats
+
+
+# ---------------- 内存统计 ----------------
+
+def memory_stats() -> dict[str, Any]:
+    """MLX 的统一内存分配不计入系统 wired，必须在进程内部读它自己的计数。
+
+    - active：MLX 当前持有的张量（模型权重 + KV cache）
+    - cache ：MLX 内部的分配器缓存，可被回收
+    - peak  ：历史峰值，用来判断是否接近内存上限
+    - rss   ：进程常驻集，含 Python 运行时本身
+    """
+    out: dict[str, Any] = {}
+    try:
+        get_active = getattr(mx, "get_active_memory", None) or mx.metal.get_active_memory
+        get_cache = getattr(mx, "get_cache_memory", None) or mx.metal.get_cache_memory
+        get_peak = getattr(mx, "get_peak_memory", None) or mx.metal.get_peak_memory
+        out["mlx_active_gb"] = round(get_active() / 1e9, 2)
+        out["mlx_cache_gb"] = round(get_cache() / 1e9, 2)
+        out["mlx_peak_gb"] = round(get_peak() / 1e9, 2)
+    except Exception:
+        pass
+    try:
+        import resource
+        # macOS 上 ru_maxrss 的单位是字节（Linux 是 KB）
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        out["process_rss_gb"] = round(rss / (1e9 if sys.platform == "darwin" else 1e6), 2)
+    except Exception:
+        pass
+    try:
+        out["system_total_gb"] = round(os.sysconf("SC_PAGE_SIZE")
+                                       * os.sysconf("SC_PHYS_PAGES") / 1e9, 1)
+    except Exception:
+        pass
+    return out
 
 
 # ---------------- 可调参数 ----------------
@@ -338,6 +375,7 @@ class Handler(BaseHTTPRequestHandler):
             s["cache_hits"] = ENGINE.cache.hits
             s["cache_misses"] = ENGINE.cache.misses
             s["model"] = ENGINE.model_id
+            s.update(memory_stats())
             self._json(s)
         elif path == "/config":
             self._json(ENGINE.cfg.as_dict())
