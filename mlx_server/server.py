@@ -164,6 +164,12 @@ class Engine:
             if self.cache_dir:
                 for m in self.pool.load_all(self.cache_dir):
                     print(f"[缓存] 恢复 {m}", flush=True)
+                # 恢复完成后排一个预热任务：把各槽的公共前缀做成 base，
+                # 新项目首次请求就能接上，不必从零 prefill。
+                # 用后台线程投递，避免在工作线程里自己等自己。
+                threading.Thread(
+                    target=lambda: print(f"[缓存] {self.warmup_base()}", flush=True),
+                    daemon=True).start()
         except Exception as e:
             self._load_error = e
         finally:
@@ -179,6 +185,8 @@ class Engine:
                     # MLX 的 stream 绑在本线程，存盘也必须在这里做，
                     # 否则会报 "There is no Stream(gpu, N) in current thread"
                     task["result"] = self.pool.save_all(task["dir"])
+                elif kind == "warmup_base":
+                    task["result"] = self._warmup_base_sync()
                 else:
                     task["result"] = self._generate_sync(task["body"])
             except Exception as e:
@@ -195,6 +203,47 @@ class Engine:
         task["done"].wait()
         if task.get("error"):
             raise task["error"]
+        return task["result"]
+
+    def _warmup_base_sync(self) -> str:
+        """预热公共前缀基线。只在工作线程调用。
+
+        不同项目的系统提示前 80%+ 相同（差异从 memory 路径、CLAUDE.md 起），
+        把这段公共部分单独 prefill 成 base 槽，新项目首次请求就能接上它，
+        只需处理剩余差异，而不是从零 prefill 三万 token。
+        """
+        from mlx_lm.models.cache import make_prompt_cache
+
+        groups = self.pool.all_common_prefixes()
+        if not groups:
+            return "现有缓存不足两份或公共前缀太短，跳过"
+
+        existing = self.pool.base_keys()
+        if len(existing) >= len(groups) and self.pool.base_total() > 0:
+            return f"已有 {len(existing)} 个 base（合计 {self.pool.base_total()} token），无需重建"
+
+        done = []
+        step = 2048
+        for idx, tokens in enumerate(groups):
+            t = time.time()
+            cache = make_prompt_cache(self.model)
+            for i in range(0, len(tokens), step):
+                self.model(mx.array(tokens[i:i + step])[None], cache=cache)
+                mx.eval([c.state for c in cache])
+            mgr = PromptCacheManager(self.model)
+            mgr.can_trim = self.pool._probe.can_trim
+            mgr.cache = cache
+            self.pool.install_base(tokens, mgr, idx)
+            done.append(f"#{idx}={len(tokens)}tok/{time.time() - t:.0f}s")
+        return "base 预热完成：" + ", ".join(done)
+
+    def warmup_base(self, timeout: float = 900) -> str:
+        task: dict[str, Any] = {"kind": "warmup_base", "done": threading.Event()}
+        self._queue.put(task)
+        if not task["done"].wait(timeout):
+            return "预热超时"
+        if task.get("error"):
+            return f"预热失败：{task['error']}"
         return task["result"]
 
     def save_cache(self, directory: Path, timeout: float = 120) -> list[str]:
@@ -456,6 +505,8 @@ class Handler(BaseHTTPRequestHandler):
             s["cache_misses"] = ps["misses"]
             s["cache_slots"] = ps["slots"]
             s["cache_max_slots"] = ps["max_slots"]
+            s["cache_base_tokens"] = ENGINE.pool.base_total()
+            s["cache_bases"] = len(ENGINE.pool.base_keys())
             s["cache_evictions"] = ps["evictions"]
             s["sessions"] = ps["sessions"]
             s["model"] = ENGINE.model_id
@@ -482,6 +533,10 @@ class Handler(BaseHTTPRequestHandler):
             for c in changed:
                 print(f"[配置] {c}", flush=True)
             self._json({"ok": True, "changed": changed, "config": ENGINE.cfg.as_dict()})
+            return
+
+        if path == "/cache/warmup":
+            self._json({"ok": True, "message": ENGINE.warmup_base()})
             return
 
         if path == "/cache/save":

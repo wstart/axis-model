@@ -104,6 +104,98 @@ class CachePool:
         with self.lock:
             self.slots.clear()
 
+    # ---------- 公共前缀基线 ----------
+    # 不同项目的系统提示前 80%+ 是相同的（差异从 memory 路径、CLAUDE.md 才开始）。
+    # 把这段公共部分单独预热成一个 base 槽，新项目第一次请求就能接上它，
+    # 只需处理剩下的差异部分，而不是从零 prefill 三万 token。
+
+    # Claude Code 有两类会话，系统提示差着约 8000 token（主会话约 30K，
+    # sdk 子会话约 38K）。单个 base 只能覆盖一类——长 base 不可能是短
+    # prompt 的前缀，短的那类就永远命不中。所以按组各建一个。
+    BASE_KEY = "__base__"
+    BASE_PREFIX = "__base"
+
+    def base_keys(self) -> list[str]:
+        with self.lock:
+            return [k for k in self.slots if k.startswith(self.BASE_PREFIX)]
+
+    def common_prefix_of_slots(self, min_len: int = 4000) -> list[int]:
+        """算出「同源」槽共有的最长前缀，作为 base 的候选内容。
+
+        不能直接取所有槽的交集：只要混进一个来源不同的槽（比如一次性的测试
+        prompt），交集立刻被压到几乎为零，base 就永远建不起来。
+        所以先按相似度分组——以最长的槽为基准，把与它重合超过阈值的归为一组，
+        只在组内求交集，离群的忽略掉。
+        """
+        with self.lock:
+            seqs = [list(m.tokens) for k, m in self.slots.items()
+                    if k != self.BASE_KEY and len(m.tokens) > min_len]
+        if len(seqs) < 2:
+            return []
+
+        groups = self._group_prefixes(seqs, min_len)
+        return groups[0] if groups else []
+
+    def all_common_prefixes(self, min_len: int = 4000) -> list[list[int]]:
+        """按同源分组，每组给出一条公共前缀。
+
+        Claude Code 的主会话与 sdk 子会话系统提示相差约 8000 token，
+        必须各建一个 base，否则短的那类永远匹配不上长 base。
+        """
+        with self.lock:
+            seqs = [list(m.tokens) for k, m in self.slots.items()
+                    if not k.startswith(self.BASE_PREFIX) and len(m.tokens) > min_len]
+        return self._group_prefixes(seqs, min_len)
+
+    def _group_prefixes(self, seqs: list[list[int]], min_len: int) -> list[list[int]]:
+        if len(seqs) < 2:
+            return []
+        seqs.sort(key=len, reverse=True)
+        used: set[int] = set()
+        out: list[list[int]] = []
+        for i, anchor in enumerate(seqs):
+            if i in used:
+                continue
+            idx = [j for j, s in enumerate(seqs)
+                   if j not in used and self._common_len(anchor, s) >= min_len]
+            if len(idx) < 2:
+                continue
+            common = seqs[idx[0]]
+            for j in idx[1:]:
+                common = common[: self._common_len(common, seqs[j])]
+                if len(common) < min_len:
+                    break
+            if len(common) >= min_len:
+                out.append(list(common))
+                used.update(idx)
+        # 长的先建，避免短 base 抢占匹配
+        out.sort(key=len, reverse=True)
+        return out
+
+    def has_base(self) -> bool:
+        with self.lock:
+            return self.BASE_KEY in self.slots
+
+    def base_len(self) -> int:
+        with self.lock:
+            m = self.slots.get(self.BASE_KEY)
+            return len(m.tokens) if m else 0
+
+    def install_base(self, tokens: list[int], mgr: PromptCacheManager, idx: int = 0):
+        """装入预热好的 base 槽。它不参与淘汰。"""
+        key = f"{self.BASE_PREFIX}{idx}__"
+        with self.lock:
+            mgr.tokens = list(tokens)
+            mgr.hits = 10 ** 6          # 排序键最大，_evict 永远轮不到它
+            self.slots[key] = mgr
+            self.slots.move_to_end(key, last=False)
+        print(f"[缓存] base#{idx} 就绪：{len(tokens)} token，同类新项目可直接接上", flush=True)
+
+    def base_total(self) -> int:
+        with self.lock:
+            return sum(len(m.tokens) for k, m in self.slots.items()
+                       if k.startswith(self.BASE_PREFIX))
+
     # ---------- 持久化 ----------
     # 首次建缓存要几分钟（claude -p 会开两个会话，合计约 370 秒）。
     # 存盘后重启直接接上，省掉这一次。
