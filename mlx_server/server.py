@@ -141,6 +141,7 @@ class Engine:
         self.model = None
         self.tokenizer = None
         self.pool: CachePool | None = None
+        self._warmup_state: dict[str, Any] | None = None
 
         self._queue: "queue.Queue[dict[str, Any]]" = queue.Queue()
         self._ready = threading.Event()
@@ -214,37 +215,69 @@ class Engine:
         """
         from mlx_lm.models.cache import make_prompt_cache
 
-        groups = self.pool.all_common_prefixes()
-        if not groups:
-            return "现有缓存不足两份或公共前缀太短，跳过"
+        # 预热很慢（几万 token，数分钟）。若一口气跑完，工作线程被占满，
+        # 连 /health 都无法响应——刚启动反而最卡。
+        # 所以分片执行：每片之间检查队列，一有真实请求就保存进度让路，
+        # 请求处理完再由后台线程续上。
+        st = self._warmup_state
+        if st is None:
+            groups = self.pool.all_common_prefixes()
+            if not groups:
+                return "现有缓存不足两份或公共前缀太短，跳过"
+            existing = self.pool.base_keys()
+            if len(existing) >= len(groups) and self.pool.base_total() > 0:
+                return (f"已有 {len(existing)} 个 base"
+                        f"（合计 {self.pool.base_total()} token），无需重建")
+            st = {"groups": groups, "gi": 0, "off": 0,
+                  "cache": None, "done": [], "t0": time.time()}
+            self._warmup_state = st
 
-        existing = self.pool.base_keys()
-        if len(existing) >= len(groups) and self.pool.base_total() > 0:
-            return f"已有 {len(existing)} 个 base（合计 {self.pool.base_total()} token），无需重建"
+        step = 512      # 分片要小，让路才够及时
+        while st["gi"] < len(st["groups"]):
+            tokens = st["groups"][st["gi"]]
+            if st["cache"] is None:
+                st["cache"] = make_prompt_cache(self.model)
+                st["t_group"] = time.time()
 
-        done = []
-        step = 2048
-        for idx, tokens in enumerate(groups):
-            t = time.time()
-            cache = make_prompt_cache(self.model)
-            for i in range(0, len(tokens), step):
-                self.model(mx.array(tokens[i:i + step])[None], cache=cache)
-                mx.eval([c.state for c in cache])
+            while st["off"] < len(tokens):
+                if not self._queue.empty():          # 有真实请求在等 → 让路
+                    return "__YIELD__"
+                chunk = tokens[st["off"]: st["off"] + step]
+                self.model(mx.array(chunk)[None], cache=st["cache"])
+                mx.eval([c.state for c in st["cache"]])
+                st["off"] += step
+
             mgr = PromptCacheManager(self.model)
             mgr.can_trim = self.pool._probe.can_trim
-            mgr.cache = cache
-            self.pool.install_base(tokens, mgr, idx)
-            done.append(f"#{idx}={len(tokens)}tok/{time.time() - t:.0f}s")
-        return "base 预热完成：" + ", ".join(done)
+            mgr.cache = st["cache"]
+            self.pool.install_base(tokens, mgr, st["gi"])
+            st["done"].append(f"#{st['gi']}={len(tokens)}tok/"
+                              f"{time.time() - st.get('t_group', time.time()):.0f}s")
+            st["gi"] += 1
+            st["off"] = 0
+            st["cache"] = None
 
-    def warmup_base(self, timeout: float = 900) -> str:
-        task: dict[str, Any] = {"kind": "warmup_base", "done": threading.Event()}
-        self._queue.put(task)
-        if not task["done"].wait(timeout):
-            return "预热超时"
-        if task.get("error"):
-            return f"预热失败：{task['error']}"
-        return task["result"]
+        msg = "base 预热完成：" + ", ".join(st["done"]) + \
+              f"（总计 {time.time() - st['t0']:.0f}s，含让路等待）"
+        self._warmup_state = None
+        return msg
+
+    def warmup_base(self, timeout: float = 3600) -> str:
+        """分片预热。遇到真实请求会让路，这里负责把剩下的部分接着做完。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            task: dict[str, Any] = {"kind": "warmup_base", "done": threading.Event()}
+            self._queue.put(task)
+            if not task["done"].wait(max(1.0, deadline - time.time())):
+                return "预热超时"
+            if task.get("error"):
+                self._warmup_state = None
+                return f"预热失败：{task['error']}"
+            if task["result"] != "__YIELD__":
+                return task["result"]
+            # 让位给真实请求，稍等再续
+            time.sleep(2.0)
+        return "预热超时"
 
     def save_cache(self, directory: Path, timeout: float = 120) -> list[str]:
         """把存盘任务交给工作线程执行。"""
