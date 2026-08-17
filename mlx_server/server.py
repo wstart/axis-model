@@ -40,6 +40,7 @@ from mlx_lm.sample_utils import make_sampler
 from cache_manager import PromptCacheManager
 from cache_pool import CachePool
 from reply_memory import ReplyMemory
+import openai_compat
 from protocol import (
     to_chat_messages, to_template_tools, build_content_blocks,
     split_thinking, parse_tool_calls, strip_tool_calls,
@@ -527,7 +528,7 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if path == "/health":
             self._json({"status": "ok", "model": ENGINE.model_id})
-        elif path in ("/v1/models", "/api/v0/models"):
+        elif path in ("/v1/models", "/api/v0/models", "/models"):
             self._json({"object": "list", "data": [{
                 "id": ENGINE.model_id, "object": "model",
                 "type": "llm", "state": "loaded",
@@ -592,7 +593,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True})
             return
 
-        if path not in ("/v1/messages", "/v1/chat/completions"):
+        # dsh(DeepSeek Harness) 走 OpenAI 协议：POST {base}/chat/completions
+        if path in ("/chat/completions", "/v1/chat/completions"):
+            self._openai(body)
+            return
+
+        if path != "/v1/messages":
             self._json({"error": f"未知路径 {path}"}, 404)
             return
 
@@ -615,6 +621,58 @@ class Handler(BaseHTTPRequestHandler):
                             "error": {"type": "server_error", "message": str(e)}}, 500)
             except Exception:
                 pass
+
+    def _openai(self, body: dict[str, Any]):
+        """OpenAI / DeepSeek 协议入口，翻译后复用同一条推理与缓存路径。"""
+        assert ENGINE
+        model = body.get("model", ENGINE.model_id)
+        internal = openai_compat.to_internal(body)
+        internal["_session"] = self._session_key()
+
+        want_stream = bool(body.get("stream"))
+        if not want_stream:
+            result = ENGINE.submit(internal)
+            self._json(openai_compat.to_completion(result, model))
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+
+        def sse_raw(payload: str):
+            chunk = payload.encode()
+            self.wfile.write(b"%X\r\n%s\r\n" % (len(chunk), chunk))
+            self.wfile.flush()
+
+        # 生成期间发注释行保活，避免长时间 prefill 被客户端判定超时
+        holder: dict[str, Any] = {}
+
+        def _run():
+            try:
+                holder["r"] = ENGINE.submit(internal)
+            except Exception as e:      # noqa: BLE001
+                holder["e"] = e
+
+        th = threading.Thread(target=_run, daemon=True)
+        th.start()
+        while th.is_alive():
+            th.join(timeout=5.0)
+            if th.is_alive():
+                try:
+                    sse_raw(": keep-alive\n\n")
+                except (BrokenPipeError, OSError):
+                    print("[流式] 客户端已断开", flush=True)
+                    return
+        if holder.get("e"):
+            raise holder["e"]
+
+        for c in openai_compat.stream_chunks(holder["r"], model):
+            sse_raw("data: " + json.dumps(c, ensure_ascii=False) + "\n\n")
+        sse_raw("data: [DONE]\n\n")
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
 
     @staticmethod
     def _strip(result: dict[str, Any]) -> dict[str, Any]:
