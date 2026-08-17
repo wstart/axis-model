@@ -26,9 +26,35 @@ class CachePool:
         # 探测一次即可，所有槽共享结论
         self._probe = PromptCacheManager(model)
 
-    def get(self, key: str) -> PromptCacheManager:
+    @staticmethod
+    def _common_len(a: list[int], b: list[int]) -> int:
+        n = min(len(a), len(b))
+        i = 0
+        while i < n and a[i] == b[i]:
+            i += 1
+        return i
+
+    def get(self, key: str, prompt_tokens: list[int] | None = None) -> PromptCacheManager:
+        """按内容挑槽，不按会话 id。
+
+        claude -p 每次都是新进程、新 session id，若按 id 分槽则永远命不中。
+        真正决定能否复用的是 prompt 前缀，所以这里遍历所有槽找重合最长的那个；
+        重合太少才开新槽。session id 只用来给槽起个好认的名字。
+        """
         key = key or "default"
         with self.lock:
+            if prompt_tokens:
+                best, best_len = None, 0
+                for k, m in self.slots.items():
+                    n = self._common_len(m.tokens, prompt_tokens)
+                    if n > best_len:
+                        best, best_len = k, n
+                # 重合够多才算可复用，阈值取 prompt 的一半且不少于 256 token
+                threshold = max(256, len(prompt_tokens) // 2)
+                if best is not None and best_len >= threshold:
+                    self.slots.move_to_end(best)
+                    return self.slots[best]
+
             if key in self.slots:
                 self.slots.move_to_end(key)
                 return self.slots[key]
@@ -40,7 +66,7 @@ class CachePool:
             while len(self.slots) > self.max_slots:
                 old_key, _ = self.slots.popitem(last=False)
                 self.evictions += 1
-                print(f"[缓存] 淘汰会话槽 {old_key[:8]}（超出 {self.max_slots} 个）", flush=True)
+                print(f"[缓存] 淘汰槽 {old_key[:8]}（超出 {self.max_slots} 个）", flush=True)
             return mgr
 
     def clear(self):

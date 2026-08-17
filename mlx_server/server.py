@@ -232,7 +232,7 @@ class Engine:
 
         t0 = time.time()
         session = body.get("_session") or "default"
-        slot = self.pool.get(session)
+        slot = self.pool.get(session, ids)
         cache, feed_ids, cached_n = slot.prepare(ids)
 
         # 手动把 prompt 喂完（留最后一个 token 给生成启动），
