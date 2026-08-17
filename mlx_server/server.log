@@ -19,3 +19,46 @@ You are using a model of type qwen3_5 to instantiate a model of type . This is n
 [请求] in=30589 (缓存30588) out=8 0.6s 13.0tok/s stop=end_turn
 [请求] in=30589 (缓存30588) out=8 0.6s 12.9tok/s stop=end_turn
 [请求] in=30589 (缓存30588) out=8 0.7s 10.9tok/s stop=end_turn
+[配置] enable_thinking: False → True
+[配置] include_thinking: False → True
+[请求] in=37382 (缓存0) out=8 209.3s 0.0tok/s stop=end_turn
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 53597)
+Traceback (most recent call last):
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/socketserver.py", line 766, in __init__
+    self.handle()
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/http/server.py", line 438, in handle
+    self.handle_one_request()
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/http/server.py", line 404, in handle_one_request
+    self.raw_requestline = self.rfile.readline(65537)
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/socket.py", line 720, in readinto
+    return self._sock.recv_into(b)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+ConnectionResetError: [Errno 54] Connection reset by peer
+----------------------------------------
+[请求] in=37418 (缓存0) out=152 227.3s 0.7tok/s stop=end_turn
+----------------------------------------
+Exception occurred during processing of request from ('127.0.0.1', 53960)
+Traceback (most recent call last):
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/socketserver.py", line 697, in process_request_thread
+    self.finish_request(request, client_address)
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/socketserver.py", line 362, in finish_request
+    self.RequestHandlerClass(request, client_address, self)
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/socketserver.py", line 766, in __init__
+    self.handle()
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/http/server.py", line 438, in handle
+    self.handle_one_request()
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/http/server.py", line 404, in handle_one_request
+    self.raw_requestline = self.rfile.readline(65537)
+                           ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/bbc/.pyenv/versions/3.12.10/lib/python3.12/socket.py", line 720, in readinto
+    return self._sock.recv_into(b)
+           ^^^^^^^^^^^^^^^^^^^^^^^
+ConnectionResetError: [Errno 54] Connection reset by peer
+----------------------------------------
+[请求] in=37418 (缓存37417) out=152 10.5s 14.5tok/s stop=end_turn

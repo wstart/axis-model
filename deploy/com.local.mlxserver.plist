@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.local.mlxserver</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <!-- 用真实解释器，不走 pyenv shim：shim 是 shell 脚本，
+             在 launchd 环境下取不到工作目录会直接失败 -->
+        <string>/Users/bbc/.pyenv/versions/3.12.10/bin/python3</string>
+        <string>server.py</string>
+        <string>--model</string>
+        <string>/Users/bbc/Desktop/model/Qwen3.8-27B-oQ4</string>
+        <string>--model-id</string>
+        <string>qwen38</string>
+        <string>--port</string>
+        <string>1234</string>
+        <string>--context-dir</string>
+        <string>/Users/bbc/Library/Logs/QwenToggle/contexts</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/bbc/Desktop/llm_deepseek/mlx_server</string>
+
+    <!-- 登录即启动，模型常驻内存 -->
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- 进程退出就拉起来（崩溃、被杀都算） -->
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- 拉起太频繁时的最小间隔，避免启动失败时疯狂重试 -->
+    <key>ThrottleInterval</key>
+    <integer>15</integer>
+
+    <key>StandardOutPath</key>
+    <string>/Users/bbc/Library/Logs/QwenToggle/mlxserver.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/bbc/Library/Logs/QwenToggle/mlxserver.log</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/bbc/.pyenv/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+
+    <!-- 推理要吃满 GPU，别被降频 -->
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>Nice</key>
+    <integer>-5</integer>
+</dict>
+</plist>
