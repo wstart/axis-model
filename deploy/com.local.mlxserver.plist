@@ -12,9 +12,9 @@
         <string>/Users/bbc/.pyenv/versions/3.12.10/bin/python3</string>
         <string>server.py</string>
         <string>--model</string>
-        <string>/Users/bbc/Desktop/model/Qwen3.8-27B-oQ4</string>
+        <string>/Users/bbc/Desktop/model/Qwen3.6-35B-A3B-8bit</string>
         <string>--model-id</string>
-        <string>qwen38</string>
+        <string>qwen36</string>
         <string>--port</string>
         <string>1234</string>
         <string>--context-dir</string>
@@ -22,9 +22,6 @@
         <!-- 前缀缓存存盘，重启后直接接上，省掉几分钟冷启动 -->
         <string>--cache-dir</string>
         <string>/Users/bbc/Library/Caches/QwenToggle/prompt-cache</string>
-        <!-- MTP 草稿模型：推测解码，用小头预测多个 token 由主模型一次校验 -->
-        <string>--draft-model</string>
-        <string>/Users/bbc/Desktop/model/Qwen3.8-27B-MTP-8bit</string>
     </array>
 
     <!-- 停止时给足时间把缓存写盘：16 槽满载约 34 GB，
