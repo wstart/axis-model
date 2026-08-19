@@ -232,3 +232,80 @@ enum ServerAPI {
         return text
     }
 }
+
+// MARK: - HuggingFace 搜索与下载
+// 搜索走官方 API（hf-mirror 对 /api/* 只会 308 重定向回官方，镜像不了），
+// 下载走 hf-mirror + aria2c 多线程。
+
+struct HubModel: Identifiable, Sendable, Equatable {
+    let id: String
+    let downloads: Int
+    let likes: Int
+    let updated: String
+    var shortName: String { id.split(separator: "/").last.map(String.init) ?? id }
+}
+
+struct HubRepoInfo: Sendable, Equatable {
+    var sizeGB: Double = 0
+    var files: Int = 0
+    var mlxReady: Bool = false
+}
+
+struct DownloadState: Sendable, Equatable {
+    var status: String = "idle"      // idle / running / done / stopped
+    var repo: String = ""
+    var sizeGB: Double = 0
+    var totalGB: Double = 0
+    var percent: Double = 0
+    var speedMBps: Double = 0
+    var elapsed: Int = 0
+    var warning: String?
+    var running: Bool { status == "running" }
+}
+
+extension ServerAPI {
+    static func hubSearch(_ q: String, mlxOnly: Bool = true) -> [HubModel] {
+        let esc = q.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? q
+        guard let j = get("/hub/search?q=\(esc)&mlx=\(mlxOnly ? 1 : 0)", timeout: 30),
+              let arr = j["results"] as? [[String: Any]] else { return [] }
+        return arr.compactMap { d in
+            guard let id = d["id"] as? String else { return nil }
+            return HubModel(id: id,
+                            downloads: d["downloads"] as? Int ?? 0,
+                            likes: d["likes"] as? Int ?? 0,
+                            updated: d["updated"] as? String ?? "")
+        }
+    }
+
+    static func hubInfo(_ repo: String) -> HubRepoInfo {
+        guard let j = get("/hub/info/\(repo)", timeout: 30) else { return HubRepoInfo() }
+        return HubRepoInfo(sizeGB: j["size_gb"] as? Double ?? 0,
+                           files: j["files"] as? Int ?? 0,
+                           mlxReady: j["mlx_ready"] as? Bool ?? false)
+    }
+
+    static func hubDownload(_ repo: String) -> String {
+        guard let j = post("/hub/download", ["repo": repo], timeout: 60) else { return "无响应" }
+        if (j["ok"] as? Bool) == true { return "已开始下载 \(repo)" }
+        return (j["error"] as? String) ?? "下载启动失败"
+    }
+
+    static func hubStop() -> String {
+        guard let j = post("/hub/stop", [:], timeout: 30) else { return "无响应" }
+        return (j["message"] as? String) ?? (j["error"] as? String) ?? ""
+    }
+
+    static func hubStatus() -> DownloadState {
+        guard let j = get("/hub/status", timeout: 10) else { return DownloadState() }
+        var s = DownloadState()
+        s.status = j["status"] as? String ?? "idle"
+        s.repo = j["repo"] as? String ?? ""
+        s.sizeGB = j["size_gb"] as? Double ?? 0
+        s.totalGB = j["total_gb"] as? Double ?? 0
+        s.percent = j["percent"] as? Double ?? 0
+        s.speedMBps = j["speed_mbps"] as? Double ?? 0
+        s.elapsed = j["elapsed_s"] as? Int ?? 0
+        s.warning = j["warning"] as? String
+        return s
+    }
+}

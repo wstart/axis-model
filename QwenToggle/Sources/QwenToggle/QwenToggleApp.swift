@@ -27,6 +27,11 @@ struct QwenToggleApp: App {
         }
         .defaultSize(width: 900, height: 560)
 
+        Window("模型库", id: "hub") {
+            HubView(s: server)
+        }
+        .defaultSize(width: 760, height: 480)
+
         Window("采样参数", id: "settings") {
             SettingsView(s: server)
         }

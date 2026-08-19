@@ -41,6 +41,7 @@ from cache_manager import PromptCacheManager
 from cache_pool import CachePool
 from reply_memory import ReplyMemory
 import openai_compat
+import hub
 from protocol import (
     to_chat_messages, to_template_tools, build_content_blocks,
     split_thinking, parse_tool_calls, strip_tool_calls,
@@ -568,6 +569,7 @@ class Engine:
 
 ENGINE: Engine | None = None
 MODEL_ROOTS: list[str] = ["~/Desktop/model"]
+DOWNLOADER: "hub.Downloader | None" = None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -647,6 +649,23 @@ class Handler(BaseHTTPRequestHandler):
             s["model"] = ENGINE.model_id
             s.update(memory_stats())
             self._json(s)
+        elif path == "/hub/search":
+            from urllib.parse import parse_qs, urlparse
+            q = parse_qs(urlparse(self.path).query)
+            kw = (q.get("q") or [""])[0]
+            mlx_only = (q.get("mlx") or ["1"])[0] != "0"
+            if not kw:
+                self._json({"error": "缺少查询词 q"}, 400)
+            else:
+                self._json({"query": kw,
+                            "results": hub.search(kw, mlx_only=mlx_only)})
+        elif path.startswith("/hub/info/"):
+            repo = path[len("/hub/info/"):]
+            self._json(hub.repo_info(repo))
+        elif path == "/hub/status":
+            st = DOWNLOADER.status() if DOWNLOADER else {"status": "unavailable"}
+            st["log"] = DOWNLOADER.tail_log() if DOWNLOADER else ""
+            self._json(st)
         elif path == "/models/available":
             cur = ENGINE.model_id
             self._json({"current": cur, "current_path": ENGINE.model_path,
@@ -672,6 +691,24 @@ class Handler(BaseHTTPRequestHandler):
             for c in changed:
                 print(f"[配置] {c}", flush=True)
             self._json({"ok": True, "changed": changed, "config": ENGINE.cfg.as_dict()})
+            return
+
+        if path == "/hub/download":
+            if not DOWNLOADER:
+                self._json({"ok": False, "error": "下载器不可用"}, 400)
+                return
+            repo = body.get("repo") or ""
+            if not repo:
+                self._json({"ok": False, "error": "缺少 repo"}, 400)
+                return
+            info = hub.repo_info(repo)
+            r = DOWNLOADER.start(repo, info.get("size_gb", 0.0))
+            r["info"] = info
+            self._json(r)
+            return
+
+        if path == "/hub/stop":
+            self._json(DOWNLOADER.stop() if DOWNLOADER else {"ok": False})
             return
 
         if path == "/model/switch":
@@ -920,6 +957,10 @@ def main():
         MODEL_ROOTS[:] = args.model_root
     ctx_dir = Path(args.context_dir).expanduser() if args.context_dir else None
     cache_dir = Path(args.cache_dir).expanduser() if args.cache_dir else None
+    global DOWNLOADER
+    DOWNLOADER = hub.Downloader(
+        hfd_path=str(Path(MODEL_ROOTS[0]).expanduser() / "hfd.sh"),
+        dest_root=MODEL_ROOTS[0])
     ENGINE = Engine(args.model, args.model_id, ctx_dir, cache_dir,
                     draft_path=str(Path(args.draft_model).expanduser()) if args.draft_model else '')
 

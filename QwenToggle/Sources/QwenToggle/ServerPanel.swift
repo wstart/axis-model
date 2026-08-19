@@ -145,6 +145,14 @@ struct ServerPanel: View {
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
 
+                Button("模型库") {
+                    openWindow(id: "hub")
+                    NSApp.activate(ignoringOtherApps: true)
+                }
+                .buttonStyle(.plain)
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+
                 Button("参数") {
                     openWindow(id: "settings")
                     NSApp.activate(ignoringOtherApps: true)

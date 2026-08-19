@@ -15,6 +15,7 @@ final class MLXServerController: ObservableObject {
     @Published var models: [AvailableModel] = []
     @Published var currentModel: String = ""
     @Published var switching = false
+    @Published var download = DownloadState()
 
     private var process: Process?
     private var timer: Timer?
@@ -181,6 +182,29 @@ final class MLXServerController: ObservableObject {
 
     // MARK: - 轮询
 
+    private var lastDownloadStatus = ""
+
+    private func pollDownload() {
+        Task.detached(priority: .utility) {
+            let d = ServerAPI.hubStatus()
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.download != d { self.download = d }
+                // 状态跃迁时记一笔，下载完自动刷新可用模型列表
+                if d.status != self.lastDownloadStatus {
+                    if d.status == "done" {
+                        self.log.log(.success, "下载完成：\(d.repo)")
+                        self.refreshModels()
+                    } else if d.status == "stopped" && !self.lastDownloadStatus.isEmpty {
+                        self.log.log(.warn, "下载已停止：\(d.repo)（断点保留）")
+                        self.refreshModels()
+                    }
+                    self.lastDownloadStatus = d.status
+                }
+            }
+        }
+    }
+
     private func probeOnce() {
         Task.detached(priority: .utility) {
             let ok = ServerAPI.health()
@@ -213,7 +237,23 @@ final class MLXServerController: ObservableObject {
                 if let s { self.stats = s }
                 if let c, c != self.config { self.config = c }
                 if self.models.isEmpty && ok { self.refreshModels() }
+                if ok { self.pollDownload() }
             }
+        }
+    }
+
+    func startDownload(_ repo: String) {
+        log.log(.info, "开始下载 \(repo)", detail: "走 hf-mirror.com + aria2c 多线程")
+        Task.detached(priority: .userInitiated) {
+            let msg = ServerAPI.hubDownload(repo)
+            await MainActor.run { [weak self] in self?.log.log(.info, msg) }
+        }
+    }
+
+    func stopDownload() {
+        Task.detached(priority: .userInitiated) {
+            let msg = ServerAPI.hubStop()
+            await MainActor.run { [weak self] in self?.log.log(.warn, msg) }
         }
     }
 
