@@ -142,8 +142,11 @@ struct HubView: View {
                             .font(.system(size: 10)).foregroundStyle(.orange)
                     }
                     Button {
-                        s.startDownload(id)
-                        message = "已开始下载，走 hf-mirror + aria2c 多线程"
+                        message = "正在启动…"
+                        Task.detached(priority: .userInitiated) {
+                            let r = ServerAPI.hubDownload(id)
+                            await MainActor.run { message = r }
+                        }
                     } label: {
                         Label("下载到本地", systemImage: "arrow.down.circle.fill")
                             .frame(maxWidth: .infinity)
@@ -155,7 +158,11 @@ struct HubView: View {
                     }
                 }
                 if !message.isEmpty {
-                    Text(message).font(.system(size: 10)).foregroundStyle(.green)
+                    Text(message)
+                        .font(.system(size: 10))
+                        .foregroundStyle(message.contains("已开始") || message.contains("正在")
+                                         ? Color.green : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
                 Spacer()

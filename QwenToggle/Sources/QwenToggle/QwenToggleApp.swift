@@ -12,8 +12,11 @@ struct QwenToggleApp: App {
             MenuView(c: controller, s: server)
                 .onAppear { controller.start() }
         } label: {
-            // 服务在跑时实心，一眼看出状态
-            Image(systemName: (server.running || controller.modelLoaded) ? "cpu.fill" : "cpu")
+            // 下载中换成下载图标，菜单收起时也知道有任务在跑；
+            // 否则服务在跑显示实心 cpu
+            Image(systemName: server.download.running
+                  ? "arrow.down.circle.fill"
+                  : ((server.running || controller.modelLoaded) ? "cpu.fill" : "cpu"))
         }
         .menuBarExtraStyle(.window)
 

@@ -12,17 +12,19 @@ struct MenuView: View {
             Divider().padding(.vertical, 10)
             ServerPanel(s: s)
             Divider().padding(.vertical, 10)
-            lmStudioSection
-            if let err = c.lastError { errorRow(err) }
+            // 系统级功能入口，做成图标格子，比一行小字醒目得多
+            ActionGrid(s: s)
             Divider().padding(.vertical, 10)
             clientsSection
             Divider().padding(.vertical, 10)
             memoryRow
             Divider().padding(.vertical, 10)
+            lmStudioSection
+            Divider().padding(.vertical, 10)
             footer
         }
         .padding(14)
-        .frame(width: 302)
+        .frame(width: 330)
     }
 
     // MARK: 标题
@@ -292,20 +294,9 @@ struct MenuView: View {
         HStack {
             Button {
                 c.refresh()
+                s.refreshModels()
             } label: {
                 Label("刷新", systemImage: "arrow.clockwise")
-                    .font(.system(size: 11))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-
-            Spacer()
-
-            Button {
-                openWindow(id: "log")
-                NSApp.activate(ignoringOtherApps: true)
-            } label: {
-                Label("日志", systemImage: "list.bullet.rectangle")
                     .font(.system(size: 11))
             }
             .buttonStyle(.plain)
@@ -323,4 +314,5 @@ struct MenuView: View {
             .foregroundStyle(.secondary)
         }
     }
+
 }

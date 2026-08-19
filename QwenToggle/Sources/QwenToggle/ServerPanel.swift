@@ -131,35 +131,11 @@ struct ServerPanel: View {
                 }
             }
 
-            HStack(spacing: 10) {
+            HStack {
                 Text("累计 \(s.stats.totalRequests) 次请求")
                     .font(.system(size: 9))
                     .foregroundStyle(.tertiary)
                 Spacer()
-                Button("上下文") {
-                    s.refreshContexts()
-                    openWindow(id: "contexts")
-                    NSApp.activate(ignoringOtherApps: true)
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-
-                Button("模型库") {
-                    openWindow(id: "hub")
-                    NSApp.activate(ignoringOtherApps: true)
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-
-                Button("参数") {
-                    openWindow(id: "settings")
-                    NSApp.activate(ignoringOtherApps: true)
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
             }
         }
     }
