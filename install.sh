@@ -44,7 +44,12 @@ done
 ok "Python $("$PY" -c 'import sys;print("%d.%d.%d"%sys.version_info[:3])') → $PY"
 
 command -v swift >/dev/null || die "需要 Xcode 命令行工具：xcode-select --install"
-ok "Swift $(swift --version 2>&1 | head -1 | grep -oE 'version [0-9.]+' | cut -d' ' -f2)"
+SWIFT_VER="$(swift --version 2>&1 | head -1 | grep -oE 'version [0-9.]+' | cut -d' ' -f2)"
+# Package.swift 声明 tools-version 5.9，低于此版本会直接拒绝解析
+if [[ "$(printf '%s\n5.9\n' "$SWIFT_VER" | sort -V | head -1)" != "5.9" ]]; then
+    die "Swift $SWIFT_VER 过低，需要 5.9+（升级 Xcode 或命令行工具）"
+fi
+ok "Swift $SWIFT_VER"
 
 DISK_GB=$(df -g "$HOME" | tail -1 | awk '{print $4}')
 if (( DISK_GB < 45 )); then

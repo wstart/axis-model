@@ -65,7 +65,7 @@ git clone https://github.com/wstart/axis-model && cd axis-model
 推理服务并启动。没有本地模型时会按内存大小推荐一个并询问是否下载
 （64GB+ 推荐 8bit 约 37GB，否则 4bit 约 20GB），走 hf-mirror 镜像。
 
-要求：macOS 14+、Apple Silicon、Python 3.10+、Xcode 命令行工具。
+要求：macOS 14+、Apple Silicon、Python 3.10+、Swift 5.9+（Xcode 命令行工具）。
 
 卸载：
 
