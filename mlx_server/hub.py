@@ -143,8 +143,11 @@ class Downloader:
 
             alive = self.proc is not None and self.proc.poll() is None
             if not alive:
-                self.state["status"] = "done" if (st.get("total_gb") and
-                                                  size >= st["total_gb"] * 0.97) else "stopped"
+                # du 给的是 GiB，HF API 的 total_gb 是十进制 GB，
+                # 直接比会把完整下载误判成中断（34.3 GiB vs 36.85 GB）。
+                total_gib = (st.get("total_gb") or 0) * 1e9 / (1024 ** 3)
+                self.state["status"] = ("done" if total_gib and size >= total_gib * 0.97
+                                        else "stopped")
                 st = dict(self.state)
                 st["size_gb"] = size
                 return st
@@ -152,7 +155,8 @@ class Downloader:
             elapsed = max(1.0, now - st["started"])
             st.update({
                 "size_gb": size,
-                "percent": round(size / st["total_gb"] * 100, 1) if st.get("total_gb") else None,
+                "percent": round(size / ((st["total_gb"] * 1e9) / (1024 ** 3)) * 100, 1)
+                           if st.get("total_gb") else None,
                 "speed_mbps": round(size * 1024 / elapsed, 1),
                 "elapsed_s": round(elapsed),
                 "stalled_s": round(stalled),
