@@ -56,29 +56,42 @@ prefill 到稳定前缀处拍快照，生成结束后恢复，让缓存始终停
 
 ## 安装
 
-需要 macOS 14+、Apple Silicon、Python 3.12+、Xcode 命令行工具。
+```bash
+git clone https://github.com/wstart/axis-model && cd axis-model
+./install.sh
+```
+
+脚本会检查环境、装依赖（mlx-lm / aria2）、编译菜单栏应用、配置开机自启的
+推理服务并启动。没有本地模型时会按内存大小推荐一个并询问是否下载
+（64GB+ 推荐 8bit 约 37GB，否则 4bit 约 20GB），走 hf-mirror 镜像。
+
+要求：macOS 14+、Apple Silicon、Python 3.10+、Xcode 命令行工具。
+
+卸载：
 
 ```bash
-pip install mlx-lm
-brew install aria2                      # 模型下载用
+./uninstall.sh            # 保留模型文件
+./uninstall.sh --purge    # 连模型一起删
+```
 
-git clone <this-repo> && cd axis-model
+<details>
+<summary>手动部署（不用脚本）</summary>
 
-# 编译菜单栏应用
+```bash
+pip install mlx-lm && brew install aria2
 cd QwenToggle && ./build.sh && open QwenToggle.app && cd ..
 
-# 部署推理服务（改掉 plist 里的 YOUR_USERNAME 和模型路径）
-cp deploy/com.local.mlxserver.plist ~/Library/LaunchAgents/
-launchctl load ~/Library/LaunchAgents/com.local.mlxserver.plist
-```
-
-也可以直接跑，不用 launchd：
-
-```bash
 cd mlx_server
-python3 server.py --model /path/to/mlx-model --model-id local --port 1234 \
-  --cache-dir ~/Library/Caches/AxisModel/prompt-cache
+python3 server.py --model /path/to/mlx-model --port 1234 \
+  --cache-dir ~/Library/Caches/AxisModel/prompt-cache \
+  --model-root ~/Desktop/model
 ```
+
+想开机自启就把 `deploy/com.local.mlxserver.plist` 里的 `YOUR_USERNAME`
+和模型路径改掉，放进 `~/Library/LaunchAgents/` 后 `launchctl load`。
+注意 Python 要填真实解释器路径，pyenv 的 shim 在 launchd 环境下会失败。
+
+</details>
 
 ## 使用
 

@@ -1,0 +1,228 @@
+#!/usr/bin/env bash
+# Axis Model 一键安装：检查环境 → 装依赖 → 编译应用 → 配置服务 → 启动
+set -euo pipefail
+
+BOLD='\033[1m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; DIM='\033[2m'; NC='\033[0m'
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODEL_ROOT="${AXIS_MODEL_ROOT:-$HOME/Desktop/model}"
+PLIST_LABEL="com.local.mlxserver"
+PLIST_PATH="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
+PORT="${AXIS_PORT:-1234}"
+
+say()  { printf "${BOLD}▸ %s${NC}\n" "$1"; }
+ok()   { printf "  ${GREEN}✓${NC} %s\n" "$1"; }
+warn() { printf "  ${YELLOW}!${NC} %s\n" "$1"; }
+die()  { printf "  ${RED}✗ %s${NC}\n" "$1"; exit 1; }
+dim()  { printf "  ${DIM}%s${NC}\n" "$1"; }
+
+# ---------- 1. 环境检查 ----------
+say "检查运行环境"
+
+[[ "$(uname -s)" == "Darwin" ]] || die "只支持 macOS"
+[[ "$(uname -m)" == "arm64" ]]  || die "需要 Apple Silicon（MLX 不支持 Intel Mac）"
+ok "macOS $(sw_vers -productVersion) on $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo Apple Silicon)"
+
+MEM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+if (( MEM_GB < 32 )); then
+    warn "内存 ${MEM_GB} GB —— 只够跑 4bit 小模型（<20GB）"
+elif (( MEM_GB < 64 )); then
+    ok "内存 ${MEM_GB} GB —— 建议 4bit 量化（约 20GB）"
+else
+    ok "内存 ${MEM_GB} GB —— 可跑 8bit（约 37GB），质量更好"
+fi
+
+# Python：必须是真实解释器路径，pyenv shim 在 launchd 下会失败
+PY=""
+for cand in "$(command -v python3.13 || true)" "$(command -v python3.12 || true)" "$(command -v python3 || true)"; do
+    [[ -n "$cand" ]] || continue
+    real="$("$cand" -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
+    [[ -n "$real" ]] || continue
+    ver="$("$real" -c 'import sys; print("%d.%d"%sys.version_info[:2])' 2>/dev/null || echo 0)"
+    if [[ "$(printf '%s\n3.10\n' "$ver" | sort -V | head -1)" == "3.10" ]]; then PY="$real"; break; fi
+done
+[[ -n "$PY" ]] || die "需要 Python 3.10+，请先安装（brew install python@3.12）"
+ok "Python $("$PY" -c 'import sys;print("%d.%d.%d"%sys.version_info[:3])') → $PY"
+
+command -v swift >/dev/null || die "需要 Xcode 命令行工具：xcode-select --install"
+ok "Swift $(swift --version 2>&1 | head -1 | grep -oE 'version [0-9.]+' | cut -d' ' -f2)"
+
+DISK_GB=$(df -g "$HOME" | tail -1 | awk '{print $4}')
+if (( DISK_GB < 45 )); then
+    warn "磁盘剩余 ${DISK_GB} GB —— 一个 8bit 模型约需 37 GB"
+else
+    ok "磁盘剩余 ${DISK_GB} GB"
+fi
+
+# ---------- 2. 依赖 ----------
+say "安装依赖"
+
+if "$PY" -c "import mlx_lm" 2>/dev/null; then
+    ok "mlx-lm $("$PY" -c 'import mlx_lm;print(mlx_lm.__version__)')"
+else
+    dim "安装 mlx-lm（首次约 1-2 分钟）…"
+    "$PY" -m pip install -q --upgrade pip >/dev/null 2>&1 || true
+    "$PY" -m pip install -q mlx-lm || die "mlx-lm 安装失败"
+    ok "mlx-lm 已安装"
+fi
+
+if command -v aria2c >/dev/null; then
+    ok "aria2c（多线程下载）"
+else
+    if command -v brew >/dev/null; then
+        dim "安装 aria2…"
+        brew install -q aria2 >/dev/null 2>&1 && ok "aria2c 已安装" || warn "aria2 安装失败，下载会退回单线程"
+    else
+        warn "未装 aria2，模型下载会慢；建议 brew install aria2"
+    fi
+fi
+
+mkdir -p "$MODEL_ROOT"
+[[ -f "$MODEL_ROOT/hfd.sh" ]] || {
+    dim "获取 hfd.sh 下载器…"
+    curl -fsSL https://hf-mirror.com/hfd/hfd.sh -o "$MODEL_ROOT/hfd.sh" 2>/dev/null \
+        && chmod +x "$MODEL_ROOT/hfd.sh" && ok "hfd.sh 就绪" \
+        || warn "hfd.sh 获取失败，模型库下载功能不可用"
+}
+
+# ---------- 3. 选模型 ----------
+say "准备模型"
+
+find_models() {
+    find "$MODEL_ROOT" -maxdepth 2 -name config.json -not -path "*/.*" 2>/dev/null \
+        | while read -r c; do
+            d="$(dirname "$c")"
+            ls "$d"/*.safetensors >/dev/null 2>&1 || continue
+            ls "$d"/*.aria2 >/dev/null 2>&1 && continue
+            echo "$d"
+        done
+}
+
+MODEL_PATH=""
+mapfile -t FOUND < <(find_models) 2>/dev/null || FOUND=()
+if (( ${#FOUND[@]} > 0 )); then
+    ok "发现 ${#FOUND[@]} 个本地模型"
+    for m in "${FOUND[@]}"; do
+        dim "$(basename "$m")  ($(du -sh "$m" 2>/dev/null | cut -f1))"
+    done
+    MODEL_PATH="${FOUND[0]}"
+    ok "默认使用：$(basename "$MODEL_PATH")（可在菜单栏切换）"
+else
+    if (( MEM_GB >= 64 )); then
+        SUGGEST="mlx-community/Qwen3.6-35B-A3B-8bit"; SIZE="37 GB"
+    else
+        SUGGEST="mlx-community/Qwen3.6-35B-A3B-4bit"; SIZE="20 GB"
+    fi
+    warn "未发现本地模型"
+    echo
+    printf "  按内存推荐：${BOLD}%s${NC}（%s）\n" "$SUGGEST" "$SIZE"
+    printf "  现在下载？[Y/n] "
+    read -r ans </dev/tty || ans="n"
+    if [[ ! "$ans" =~ ^[Nn] ]]; then
+        dim "下载中，走 hf-mirror 镜像…"
+        HF_ENDPOINT=https://hf-mirror.com bash "$MODEL_ROOT/hfd.sh" "$SUGGEST" \
+            --local-dir "$MODEL_ROOT/$(basename "$SUGGEST")" --tool aria2c -x 8 -j 5 \
+            || die "下载失败，可稍后在应用的「模型库」里重试"
+        MODEL_PATH="$MODEL_ROOT/$(basename "$SUGGEST")"
+        ok "模型已就位"
+    else
+        dim "跳过。启动后可在菜单栏「模型库」搜索下载"
+        MODEL_PATH="$MODEL_ROOT/PLACEHOLDER"
+    fi
+fi
+
+# ---------- 4. 编译应用 ----------
+say "编译菜单栏应用"
+cd "$REPO_DIR/QwenToggle"
+./build.sh >/dev/null 2>&1 || die "编译失败，试试单独运行 QwenToggle/build.sh 看报错"
+ok "QwenToggle.app 已生成"
+cd "$REPO_DIR"
+
+# ---------- 5. 配置服务 ----------
+say "配置推理服务"
+
+mkdir -p "$HOME/Library/LaunchAgents" \
+         "$HOME/Library/Logs/AxisModel/contexts" \
+         "$HOME/Library/Caches/AxisModel/prompt-cache"
+
+launchctl unload "$PLIST_PATH" 2>/dev/null || true
+
+cat > "$PLIST_PATH" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>$PLIST_LABEL</string>
+    <key>ProgramArguments</key>
+    <array>
+        <!-- 必须是真实解释器路径：pyenv shim 是 shell 脚本，
+             launchd 环境下取不到工作目录会直接失败 -->
+        <string>$PY</string>
+        <string>server.py</string>
+        <string>--model</string><string>$MODEL_PATH</string>
+        <string>--model-id</string><string>local</string>
+        <string>--port</string><string>$PORT</string>
+        <string>--context-dir</string><string>$HOME/Library/Logs/AxisModel/contexts</string>
+        <string>--cache-dir</string><string>$HOME/Library/Caches/AxisModel/prompt-cache</string>
+        <string>--model-root</string><string>$MODEL_ROOT</string>
+    </array>
+    <key>WorkingDirectory</key><string>$REPO_DIR/mlx_server</string>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>15</integer>
+    <!-- 退出时要把缓存写盘，16 槽满载约 34 GB，给足时间 -->
+    <key>ExitTimeOut</key><integer>300</integer>
+    <key>StandardOutPath</key><string>$HOME/Library/Logs/AxisModel/server.log</string>
+    <key>StandardErrorPath</key><string>$HOME/Library/Logs/AxisModel/server.log</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>PYTHONUNBUFFERED</key><string>1</string>
+    </dict>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>Nice</key><integer>-5</integer>
+</dict>
+</plist>
+PLIST
+ok "LaunchAgent 已写入（开机自启、崩溃自愈）"
+
+# ---------- 6. 启动 ----------
+say "启动"
+
+if [[ "$MODEL_PATH" == *PLACEHOLDER* ]]; then
+    warn "尚未选定模型，服务暂不启动"
+else
+    launchctl load "$PLIST_PATH"
+    dim "加载模型中…"
+    for i in $(seq 1 60); do
+        if curl -s --max-time 3 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+            ok "推理服务就绪 → http://127.0.0.1:$PORT"
+            break
+        fi
+        sleep 2
+        (( i == 60 )) && warn "启动超时，看日志：tail -f ~/Library/Logs/AxisModel/server.log"
+    done
+fi
+
+open "$REPO_DIR/QwenToggle/QwenToggle.app" 2>/dev/null && ok "菜单栏应用已启动"
+
+# ---------- 完成 ----------
+cat <<DONE
+
+$(printf "${GREEN}${BOLD}安装完成${NC}")
+
+  在 Claude Code 里使用：
+
+    export ANTHROPIC_BASE_URL=http://127.0.0.1:$PORT
+    export ANTHROPIC_AUTH_TOKEN=dummy
+    export ANTHROPIC_MODEL=axis_model
+    claude
+
+  模型名固定为 axis_model，之后在菜单栏换任何模型都不用改这三行。
+
+  $(printf "${DIM}菜单栏图标 → 切模型、看速度与缓存、搜索下载新模型${NC}")
+  $(printf "${DIM}日志：tail -f ~/Library/Logs/AxisModel/server.log${NC}")
+  $(printf "${DIM}卸载：./uninstall.sh${NC}")
+
+  首次请求需要建立缓存（约 3 分钟），之后每次 1-3 秒。
+
+DONE
