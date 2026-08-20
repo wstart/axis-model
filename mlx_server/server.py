@@ -553,7 +553,7 @@ class Engine:
             "type": "message",
             "role": "assistant",
             "content": blocks,
-            "model": body.get("model", self.model_id),
+            "model": MODEL_ALIAS,
             "stop_reason": stop,
             "stop_sequence": None,
             "usage": {
@@ -569,6 +569,10 @@ class Engine:
 
 ENGINE: Engine | None = None
 MODEL_ROOTS: list[str] = ["~/Desktop/model"]
+# 对外固定别名：客户端永远用这个名字，换模型不必改任何配置。
+# 请求里带什么 model 值都照单接收（本服务同时只加载一个模型，
+# 没有按名路由的必要），响应里回填这个别名以保持一致。
+MODEL_ALIAS = "axis_model"
 DOWNLOADER: "hub.Downloader | None" = None
 
 
@@ -627,11 +631,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/health":
             self._json({"status": "ok", "model": ENGINE.model_id})
         elif path in ("/v1/models", "/api/v0/models", "/models"):
-            self._json({"object": "list", "data": [{
-                "id": ENGINE.model_id, "object": "model",
-                "type": "llm", "state": "loaded",
-                "owned_by": "local-mlx",
-            }]})
+            self._json({"object": "list", "data": [
+                {"id": MODEL_ALIAS, "object": "model", "type": "llm",
+                 "state": "loaded", "owned_by": "local-mlx",
+                 "backing_model": ENGINE.model_id},
+                {"id": ENGINE.model_id, "object": "model", "type": "llm",
+                 "state": "loaded", "owned_by": "local-mlx"},
+            ]})
         elif path == "/stats":
             s = ENGINE.stats.snapshot()
             ps = ENGINE.pool.stats()
@@ -781,7 +787,7 @@ class Handler(BaseHTTPRequestHandler):
     def _openai(self, body: dict[str, Any]):
         """OpenAI / DeepSeek 协议入口，翻译后复用同一条推理与缓存路径。"""
         assert ENGINE
-        model = body.get("model", ENGINE.model_id)
+        model = MODEL_ALIAS          # 回填固定别名，客户端看到的名字始终不变
         internal = openai_compat.to_internal(body)
         internal["_session"] = self._session_key()
 
