@@ -121,7 +121,7 @@ struct ContextsView: View {
     private var detailPane: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(selected == nil ? "完整上下文" : "完整上下文 · \(selected!.prefix(8))")
+                Text(selected == nil ? "完整上下文" : "完整上下文 · " + String(selected!.prefix(8)))
                     .font(.system(size: 12, weight: .semibold))
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }

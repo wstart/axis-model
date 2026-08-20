@@ -72,8 +72,11 @@ final class LMSController: ObservableObject {
         totalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
         log.log(.info, "应用启动", detail: "lms: \(Self.lmsPath)\n目标模型: \(Target.modelKey) → \(Target.identifier)")
         refresh()
+        // Swift 5.9 严格并发下，闭包内不能再捕获 weak var 送进并发上下文，
+        // 先在同步作用域取出强引用再用。
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.refresh() }
+            guard let strongSelf = self else { return }
+            Task { @MainActor in strongSelf.refresh() }
         }
     }
 
@@ -165,12 +168,10 @@ final class LMSController: ObservableObject {
         lastError = nil
         opStart = Date()
 
-        var args: [String]
-        if shouldLoad {
-            args = ["load", Target.modelKey] + Target.loadArgs + ["--identifier", Target.identifier, "-y"]
-        } else {
-            args = ["unload", Target.identifier]
-        }
+        // 必须是 let：var 被并发闭包捕获在 Swift 5.9 下是错误
+        let args: [String] = shouldLoad
+            ? ["load", Target.modelKey] + Target.loadArgs + ["--identifier", Target.identifier, "-y"]
+            : ["unload", Target.identifier]
         log.log(.info, shouldLoad ? "开始加载模型…" : "开始卸载模型…",
                 detail: "lms " + args.joined(separator: " "))
 
@@ -385,7 +386,7 @@ final class LMSController: ObservableObject {
         if c.contains("/claude/versions/") || c.contains("/claude ")
             || n == "claude" || c.hasSuffix("/claude") {
             if let sid = extract(flag: "--session-id", from: command) {
-                return "Claude Code · \(sid.prefix(8))"
+                return "Claude Code · " + String(sid.prefix(8))
             }
             return "Claude Code"
         }

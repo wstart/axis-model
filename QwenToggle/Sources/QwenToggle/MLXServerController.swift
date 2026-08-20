@@ -31,7 +31,8 @@ final class MLXServerController: ObservableObject {
         // 可能上次的服务还在跑，先探一下
         probeOnce()
         timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.poll() }
+            guard let strongSelf = self else { return }
+            Task { @MainActor in strongSelf.poll() }
         }
     }
 
