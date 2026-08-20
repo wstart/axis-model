@@ -1,9 +1,11 @@
 import SwiftUI
+import AppKit
 
 /// 菜单栏里的 MLX 服务面板：状态 + TPM/RPM
 struct ServerPanel: View {
     @ObservedObject var s: MLXServerController
     @Environment(\.openWindow) private var openWindow
+    @State private var loadMessage: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -32,6 +34,13 @@ struct ServerPanel: View {
 
             if s.running {
                 modelPicker
+                if let m = loadMessage {
+                    Text(m)
+                        .font(.system(size: 10))
+                        .foregroundStyle(m.contains("失败") || m.contains("不") ? .orange : .green)
+                        .lineLimit(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 metrics
             }
         }
@@ -71,6 +80,7 @@ struct ServerPanel: View {
                         }
                     }
                     Divider()
+                    Button("从目录加载…") { pickDirectory() }
                     Button("刷新列表") { s.refreshModels() }
                 } label: {
                     Text(Self.shortModelName(s.currentModel))
@@ -83,6 +93,24 @@ struct ServerPanel: View {
                 .help(s.currentModel)                        // 完整名放悬停提示
             }
             Spacer(minLength: 0)
+        }
+    }
+
+    /// 打开系统目录选择器，选中后校验并加载。
+    /// 服务端本就支持任意路径，这里只是补上入口——模型未必都放在扫描目录里。
+    private func pickDirectory() {
+        let panel = NSOpenPanel()
+        panel.title = "选择模型目录"
+        panel.message = "选择包含 config.json 与 .safetensors 的 MLX 模型目录"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory() + "/Desktop")
+        NSApp.activate(ignoringOtherApps: true)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        s.loadFromPath(url.path) { msg in
+            loadMessage = msg
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { loadMessage = nil }
         }
     }
 

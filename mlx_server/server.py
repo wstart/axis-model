@@ -84,6 +84,41 @@ def memory_stats() -> dict[str, Any]:
     return out
 
 
+def inspect_model_dir(path: str) -> dict[str, Any]:
+    """检查一个目录能否作为 MLX 模型加载，并读出关键信息。"""
+    p = Path(path).expanduser()
+    if not p.exists():
+        return {"ok": False, "error": "路径不存在"}
+    if not p.is_dir():
+        return {"ok": False, "error": "不是目录"}
+    if not (p / "config.json").exists():
+        return {"ok": False, "error": "缺少 config.json（不是 MLX/HF 格式模型）"}
+    shards = list(p.glob("*.safetensors"))
+    if not shards:
+        return {"ok": False, "error": "没有 .safetensors 权重文件（GGUF 格式不支持）"}
+    if list(p.glob("*.aria2")) or list(p.glob("*.incomplete")):
+        return {"ok": False, "error": "存在未完成的下载分片"}
+
+    info: dict[str, Any] = {
+        "ok": True, "path": str(p), "id": p.name,
+        "size_gb": round(sum(f.stat().st_size for f in shards) / 1e9, 2),
+        "shards": len(shards),
+    }
+    try:
+        cfg = json.loads((p / "config.json").read_text())
+        t = cfg.get("text_config", cfg)
+        info["arch"] = (cfg.get("architectures") or ["?"])[0]
+        info["model_type"] = cfg.get("model_type")
+        q = cfg.get("quantization") or {}
+        info["quant"] = f"{q.get('bits')}bit" if q.get("bits") else "未量化(bf16/fp16)"
+        ne = t.get("num_experts") or t.get("num_local_experts")
+        info["moe"] = f"{ne}专家/激活{t.get('num_experts_per_tok')}" if ne else "dense"
+        info["context"] = t.get("max_position_embeddings")
+    except Exception as e:  # noqa: BLE001
+        info["warning"] = f"config.json 解析失败：{e}"
+    return info
+
+
 def discover_models(roots: list[str]) -> list[dict[str, Any]]:
     """扫描目录，找出可用的 MLX 模型（有 config.json + safetensors 即算）。"""
     found: list[dict[str, Any]] = []
@@ -728,6 +763,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/hub/stop":
             self._json(DOWNLOADER.stop() if DOWNLOADER else {"ok": False})
+            return
+
+        if path == "/model/inspect":
+            self._json(inspect_model_dir(body.get("path") or ""))
             return
 
         if path == "/model/switch":

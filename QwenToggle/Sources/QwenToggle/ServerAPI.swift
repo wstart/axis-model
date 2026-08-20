@@ -58,6 +58,20 @@ struct AvailableModel: Identifiable, Sendable, Equatable {
     let sizeGB: Double
 }
 
+/// 任意目录的模型信息（用于「从目录加载」）
+struct ModelDirInfo: Sendable, Equatable {
+    var ok = false
+    var path = ""
+    var id = ""
+    var sizeGB: Double = 0
+    var shards = 0
+    var arch = ""
+    var quant = ""
+    var moe = ""
+    var context = 0
+    var error: String?
+}
+
 /// 一次请求的摘要
 struct RequestSummary: Identifiable, Sendable, Equatable {
     let id: String
@@ -95,22 +109,42 @@ enum ServerAPI {
     @discardableResult
     private static func post(_ path: String, _ body: [String: Any],
                              timeout: TimeInterval = 5) -> [String: Any]? {
-        guard let url = URL(string: base + path) else { return nil }
+        postDetailed(path, body, timeout: timeout).json
+    }
+
+    /// 带诊断信息的 POST：失败时能说清是超时、连不上、还是返回体解析不了，
+    /// 而不是统统返回 nil 让上层只能报「无响应」。
+    static func postDetailed(_ path: String, _ body: [String: Any],
+                             timeout: TimeInterval = 5)
+        -> (json: [String: Any]?, error: String?) {
+        guard let url = URL(string: base + path) else { return (nil, "URL 非法") }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = timeout
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
         let sem = DispatchSemaphore(value: 0)
         var result: [String: Any]?
-        URLSession.shared.dataTask(with: req) { data, _, _ in
-            if let data, let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        var errText: String?
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            defer { sem.signal() }
+            if let e = err { errText = e.localizedDescription; return }
+            guard let data else { errText = "响应为空"; return }
+            if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 result = j
+            } else {
+                let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                let body = String(data: data.prefix(200), encoding: .utf8) ?? ""
+                errText = "HTTP \(code) 返回非 JSON：\(body)"
             }
-            sem.signal()
         }.resume()
-        _ = sem.wait(timeout: .now() + timeout + 1)
-        return result
+
+        // 等待上限比请求超时多 5 秒：URLSession 自身超时后还要回调
+        if sem.wait(timeout: .now() + timeout + 5) == .timedOut {
+            return (nil, "等待超时（\(Int(timeout))秒）")
+        }
+        return (result, errText)
     }
 
     static func health() -> Bool {
@@ -188,6 +222,32 @@ enum ServerAPI {
     /// 切换模型。加载要几十秒，超时给足。
     static func switchModel(_ m: AvailableModel) -> String {
         let j = post("/model/switch", ["path": m.path, "model_id": m.id], timeout: 600)
+        return (j?["message"] as? String) ?? "切换失败（无响应）"
+    }
+
+    /// 检查任意目录能否作为模型加载
+    static func inspectDir(_ path: String) -> ModelDirInfo {
+        let r = postDetailed("/model/inspect", ["path": path], timeout: 20)
+        guard let j = r.json else {
+            var i = ModelDirInfo(); i.error = r.error ?? "服务无响应"; return i
+        }
+        var i = ModelDirInfo()
+        i.ok = j["ok"] as? Bool ?? false
+        i.error = j["error"] as? String
+        i.path = j["path"] as? String ?? path
+        i.id = j["id"] as? String ?? ""
+        i.sizeGB = j["size_gb"] as? Double ?? 0
+        i.shards = j["shards"] as? Int ?? 0
+        i.arch = j["arch"] as? String ?? ""
+        i.quant = j["quant"] as? String ?? ""
+        i.moe = j["moe"] as? String ?? ""
+        i.context = j["context"] as? Int ?? 0
+        return i
+    }
+
+    /// 按绝对路径切换模型（不要求在扫描目录内）
+    static func switchToPath(_ path: String, id: String) -> String {
+        let j = post("/model/switch", ["path": path, "model_id": id], timeout: 900)
         return (j?["message"] as? String) ?? "切换失败（无响应）"
     }
 
@@ -286,8 +346,9 @@ extension ServerAPI {
 
     /// 解析粘贴的链接/仓库名，返回体积等信息（不下载）
     static func hubResolve(_ text: String) -> (repo: String, info: HubRepoInfo, error: String?) {
-        guard let j = post("/hub/resolve", ["repo": text], timeout: 30) else {
-            return ("", HubRepoInfo(), "服务无响应")
+        let r = postDetailed("/hub/resolve", ["repo": text], timeout: 30)
+        guard let j = r.json else {
+            return ("", HubRepoInfo(), r.error ?? "服务无响应（确认 MLX 服务在运行）")
         }
         if let err = j["error"] as? String { return ("", HubRepoInfo(), err) }
         return (j["repo"] as? String ?? "",

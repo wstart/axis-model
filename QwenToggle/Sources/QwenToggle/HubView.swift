@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// 模型库：粘贴 hf-mirror / HuggingFace 的模型链接直接下载。
 ///
@@ -11,6 +12,7 @@ struct HubView: View {
     @State private var resolving = false
     @State private var message: String?
     @State private var isError = false
+    @State private var localMessage: String?
 
     private let presets: [(String, String, String)] = [
         ("Qwen3.6-35B-A3B-8bit", "mlx-community/Qwen3.6-35B-A3B-8bit", "37 GB · MoE 激活3B · 推荐"),
@@ -26,6 +28,8 @@ struct HubView: View {
                     pasteSection
                     Divider()
                     presetSection
+                    Divider()
+                    localSection
                     Divider()
                     tipSection
                 }
@@ -126,6 +130,47 @@ struct HubView: View {
         }
     }
 
+    // MARK: 本地目录
+
+    private var localSection: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Label("从本地目录加载", systemImage: "folder")
+                .font(.system(size: 13, weight: .semibold))
+            Text("模型不在默认扫描目录（~/Desktop/model）时，可直接指定路径")
+                .font(.system(size: 11)).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Button {
+                    pickAndLoad()
+                } label: {
+                    Label("选择目录…", systemImage: "folder.badge.plus")
+                }
+                .disabled(s.switching)
+                if s.switching { ProgressView().controlSize(.small) }
+                Spacer()
+            }
+            if let m = localMessage {
+                Text(m)
+                    .font(.system(size: 11))
+                    .foregroundStyle(m.contains("失败") || m.contains("缺少") || m.contains("不")
+                                     ? .orange : .green)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func pickAndLoad() {
+        let panel = NSOpenPanel()
+        panel.title = "选择模型目录"
+        panel.message = "选择包含 config.json 与 .safetensors 的 MLX 模型目录"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory() + "/Desktop")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        localMessage = "检查中…"
+        s.loadFromPath(url.path) { msg in localMessage = msg }
+    }
+
     // MARK: 说明
 
     private var tipSection: some View {
@@ -203,6 +248,7 @@ struct HubView: View {
         resolving = true
         resolved = nil
         message = nil
+        LogStore.shared.log(.info, "查询模型：\(text)")
         Task.detached(priority: .userInitiated) {
             let r = ServerAPI.hubResolve(text)
             await MainActor.run {
@@ -210,8 +256,12 @@ struct HubView: View {
                 if let e = r.error {
                     isError = true
                     message = "查询失败：\(e)"
+                    LogStore.shared.log(.error, "查询失败：\(e)", detail: text)
                 } else {
                     resolved = (r.repo, r.info)
+                    LogStore.shared.log(.success,
+                        String(format: "%@ · %.1f GB · %@", r.repo, r.info.sizeGB,
+                               r.info.mlxReady ? "MLX ✓" : "非 MLX ✗"))
                 }
             }
         }

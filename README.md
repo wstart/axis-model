@@ -49,7 +49,7 @@ prefill 到稳定前缀处拍快照，生成结束后恢复，让缓存始终停
 - 完整请求上下文留存，可查看客户端实际发了什么、模型实际收到什么
 
 **菜单栏应用**（`QwenToggle/`）
-- 服务启停、模型一键切换（不重启服务）
+- 服务启停、模型一键切换（不重启服务）；也可指定任意目录加载，模型不必放在扫描目录内
 - TPM/RPM、缓存命中率、槽位占用、内存实时显示
 - 粘贴 hf-mirror 模型链接即可下载（aria2c 多线程，支持断点续传）
 - 请求上下文查看器、运行日志
@@ -137,6 +137,7 @@ GET  /stats                TPM/RPM、缓存命中率、内存
 GET  /contexts             最近请求；/contexts/<id> 取完整上下文
 GET|POST /config           采样参数
 GET  /models/available     可切换模型；POST /model/switch 切换
+POST /model/inspect        检查任意目录能否作为 MLX 模型加载
 POST /hub/resolve          解析粘贴的链接/仓库名，返回体积等信息
 POST /hub/download         下载；/hub/status 查进度；/hub/stop 停止
 POST /cache/save           前缀缓存存盘

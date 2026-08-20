@@ -258,6 +258,39 @@ final class MLXServerController: ObservableObject {
         }
     }
 
+    /// 从任意目录加载模型（先校验再切换）
+    func loadFromPath(_ path: String, completion: @escaping (String) -> Void) {
+        guard !switching else { completion("正在切换中，请稍候"); return }
+        switching = true
+        log.log(.info, "检查模型目录", detail: path)
+        Task.detached(priority: .userInitiated) {
+            let info = ServerAPI.inspectDir(path)
+            if !info.ok {
+                let msg = info.error ?? "无法识别为 MLX 模型"
+                await MainActor.run { [weak self] in
+                    self?.switching = false
+                    self?.log.log(.error, "目录不可用：\(msg)", detail: path)
+                    completion(msg)
+                }
+                return
+            }
+            await MainActor.run { [weak self] in
+                self?.log.log(.info,
+                    String(format: "加载 %@（%.1f GB · %@ · %@）",
+                           info.id, info.sizeGB, info.quant, info.moe))
+            }
+            let r = ServerAPI.switchToPath(info.path, id: info.id)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.switching = false
+                let ok = !r.contains("失败") && !r.contains("超时")
+                self.log.log(ok ? .success : .error, r)
+                self.refreshModels()
+                completion(r)
+            }
+        }
+    }
+
     func refreshModels() {
         Task.detached(priority: .utility) {
             let (cur, list) = ServerAPI.availableModels()
