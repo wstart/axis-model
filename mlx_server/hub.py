@@ -1,11 +1,11 @@
-"""HuggingFace 模型搜索与下载。
+"""HuggingFace 模型搜索与下载，一律先走 hf-mirror。
 
-分工是实测定下来的：
-- 搜索走 huggingface.co 的 API。hf-mirror 对 /api/* 只会 308 重定向回官方
-  （实测 location 指向 huggingface.co），镜像不了；好在查询返回的是 JSON，
-  体量小，直连够快。
-- 下载走 hf-mirror.com + aria2c 多线程。这才是镜像真正承载的部分，
-  也是直连最容易被限速卡死的地方（之前实测卡在 8.4 GB 不动、连接归零）。
+下载：镜像真正承载，配 aria2c 多线程。直连在这里最容易被限速卡死
+（实测卡在 8.4 GB 不动、连接归零、进程还活着却一个字节不下）。
+
+搜索：镜像目前对 /api/* 只回 308 重定向到官方（实测 location 指向
+huggingface.co），所以跟随重定向后终点仍是官方。仍然先请求镜像——
+将来镜像若开始承载 API，无需改代码即可受益；镜像不可达时再回退直连。
 """
 
 from __future__ import annotations
@@ -21,8 +21,27 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-HF_API = "https://huggingface.co"
 HF_MIRROR = "https://hf-mirror.com"
+HF_OFFICIAL = "https://huggingface.co"
+# 依次尝试：镜像优先，不可达时回退官方
+API_HOSTS = [HF_MIRROR, HF_OFFICIAL]
+
+
+def _api_get(path_and_query: str, timeout: int = 25) -> Any:
+    """按 API_HOSTS 顺序取 JSON，跟随重定向，失败换下一个。"""
+    last_err: Exception | None = None
+    for host in API_HOSTS:
+        try:
+            req = urllib.request.Request(
+                host + path_and_query,
+                headers={"User-Agent": "axis-model/1.0", "Accept": "application/json"})
+            # urlopen 默认跟随重定向，镜像的 308 会自动转到官方
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read())
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            continue
+    raise last_err or RuntimeError("所有 API 源均不可达")
 
 
 # ---------------- 搜索 ----------------
@@ -32,12 +51,9 @@ def search(query: str, limit: int = 20, mlx_only: bool = True) -> list[dict[str,
     params = {"search": query, "limit": str(limit), "sort": "downloads", "direction": "-1"}
     if mlx_only:
         params["author"] = "mlx-community"
-    url = f"{HF_API}/api/models?" + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={"User-Agent": "mlx-server/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=25) as r:
-            data = json.loads(r.read())
-    except Exception as e:
+        data = _api_get("/api/models?" + urllib.parse.urlencode(params))
+    except Exception as e:  # noqa: BLE001
         return [{"error": str(e)}]
 
     out = []
@@ -54,12 +70,9 @@ def search(query: str, limit: int = 20, mlx_only: bool = True) -> list[dict[str,
 
 def repo_info(repo_id: str) -> dict[str, Any]:
     """取仓库体积与文件清单，用于下载前确认大小。"""
-    url = f"{HF_API}/api/models/{repo_id}?blobs=true"
-    req = urllib.request.Request(url, headers={"User-Agent": "mlx-server/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=25) as r:
-            d = json.loads(r.read())
-    except Exception as e:
+        d = _api_get(f"/api/models/{repo_id}?blobs=true")
+    except Exception as e:  # noqa: BLE001
         return {"error": str(e)}
     sib = d.get("siblings", [])
     total = sum(f.get("size") or 0 for f in sib)
