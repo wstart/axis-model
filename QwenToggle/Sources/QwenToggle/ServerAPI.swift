@@ -284,6 +284,19 @@ extension ServerAPI {
                            mlxReady: j["mlx_ready"] as? Bool ?? false)
     }
 
+    /// 解析粘贴的链接/仓库名，返回体积等信息（不下载）
+    static func hubResolve(_ text: String) -> (repo: String, info: HubRepoInfo, error: String?) {
+        guard let j = post("/hub/resolve", ["repo": text], timeout: 30) else {
+            return ("", HubRepoInfo(), "服务无响应")
+        }
+        if let err = j["error"] as? String { return ("", HubRepoInfo(), err) }
+        return (j["repo"] as? String ?? "",
+                HubRepoInfo(sizeGB: j["size_gb"] as? Double ?? 0,
+                            files: j["files"] as? Int ?? 0,
+                            mlxReady: j["mlx_ready"] as? Bool ?? false),
+                nil)
+    }
+
     static func hubDownload(_ repo: String) -> String {
         guard let j = post("/hub/download", ["repo": repo], timeout: 60) else { return "无响应" }
         if (j["ok"] as? Bool) == true { return "已开始下载 \(repo)" }

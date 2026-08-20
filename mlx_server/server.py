@@ -703,14 +703,27 @@ class Handler(BaseHTTPRequestHandler):
             if not DOWNLOADER:
                 self._json({"ok": False, "error": "下载器不可用"}, 400)
                 return
-            repo = body.get("repo") or ""
-            if not repo:
-                self._json({"ok": False, "error": "缺少 repo"}, 400)
+            # 支持直接粘贴 hf-mirror / huggingface 的完整链接
+            repo = hub.parse_repo_id(body.get("repo") or "")
+            if not repo or "/" not in repo:
+                self._json({"ok": False,
+                            "error": "需要 owner/name 形式，或直接粘贴模型页链接"}, 400)
                 return
             info = hub.repo_info(repo)
             r = DOWNLOADER.start(repo, info.get("size_gb", 0.0))
             r["info"] = info
             self._json(r)
+            return
+
+        if path == "/hub/resolve":
+            repo = hub.parse_repo_id(body.get("repo") or "")
+            if not repo or "/" not in repo:
+                self._json({"ok": False, "error": "无法识别，请粘贴模型页链接或 owner/name"}, 400)
+                return
+            info = hub.repo_info(repo)
+            info["repo"] = repo
+            info["ok"] = "error" not in info
+            self._json(info)
             return
 
         if path == "/hub/stop":

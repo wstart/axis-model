@@ -44,6 +44,32 @@ def _api_get(path_and_query: str, timeout: int = 25) -> Any:
     raise last_err or RuntimeError("所有 API 源均不可达")
 
 
+def parse_repo_id(text: str) -> str:
+    """从用户粘贴的内容里提取仓库 ID。
+
+    支持这些形态（都是从 hf-mirror / huggingface 页面复制时的常见样子）：
+      mlx-community/Qwen3.6-35B-A3B-8bit
+      https://hf-mirror.com/mlx-community/Qwen3.6-35B-A3B-8bit
+      https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-8bit/tree/main
+      hf-mirror.com/mlx-community/Qwen3.6-35B-A3B-8bit
+    """
+    t = (text or "").strip().strip('"\'')
+    if not t:
+        return ""
+    # 去掉协议与域名
+    t = re.sub(r"^https?://", "", t)
+    t = re.sub(r"^(hf-mirror\.com|huggingface\.co|hf\.co)/", "", t)
+    # 去掉页面路径后缀（/tree/main、/blob/...、?查询、#锚点）
+    t = re.split(r"[?#]", t)[0]
+    t = re.sub(r"/(tree|blob|resolve|commits?|discussions|settings)(/.*)?$", "", t)
+    t = t.strip("/")
+    # 只保留 owner/name 两段
+    parts = [p for p in t.split("/") if p]
+    if len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    return t
+
+
 # ---------------- 搜索 ----------------
 
 def search(query: str, limit: int = 20, mlx_only: bool = True) -> list[dict[str, Any]]:

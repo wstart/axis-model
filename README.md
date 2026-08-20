@@ -51,7 +51,7 @@ prefill 到稳定前缀处拍快照，生成结束后恢复，让缓存始终停
 **菜单栏应用**（`QwenToggle/`）
 - 服务启停、模型一键切换（不重启服务）
 - TPM/RPM、缓存命中率、槽位占用、内存实时显示
-- 内置 HuggingFace 模型搜索与下载（走 hf-mirror + aria2c 多线程）
+- 粘贴 hf-mirror 模型链接即可下载（aria2c 多线程，支持断点续传）
 - 请求上下文查看器、运行日志
 
 ## 安装
@@ -137,7 +137,8 @@ GET  /stats                TPM/RPM、缓存命中率、内存
 GET  /contexts             最近请求；/contexts/<id> 取完整上下文
 GET|POST /config           采样参数
 GET  /models/available     可切换模型；POST /model/switch 切换
-GET  /hub/search?q=        搜索 HuggingFace；POST /hub/download 下载
+POST /hub/resolve          解析粘贴的链接/仓库名，返回体积等信息
+POST /hub/download         下载；/hub/status 查进度；/hub/stop 停止
 POST /cache/save           前缀缓存存盘
 ```
 
@@ -147,9 +148,8 @@ POST /cache/save           前缀缓存存盘
   加载失败会自动退回普通解码
 - 换工作目录会因系统提示里的 memory 路径变化导致前缀断开，需另占一槽
   （这正是槽位设 16 的原因）
-- 搜索一律先请求 hf-mirror，但镜像目前对 `/api/*` 只回 308 重定向到官方，
-  所以跟随后终点仍是 huggingface.co；镜像不可达时自动回退直连。
-  下载才是镜像真正承载的部分
+- 不做站内搜索：hf-mirror 对 `/api/*` 只回 308 重定向、并不真正承载查询。
+  改为在镜像站上自行搜索，把链接粘贴进「模型库」窗口即可下载
 
 ## 许可
 
