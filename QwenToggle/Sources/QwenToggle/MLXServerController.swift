@@ -271,7 +271,7 @@ final class MLXServerController: ObservableObject {
     func switchTo(_ m: AvailableModel) {
         guard !switching else { return }
         switching = true
-        log.log(.info, "切换模型 → \(m.id)",
+        log.log(.info, "切换模型 → \(ServerPanel.shortModelName(m.id))",
                 detail: "\(m.path)\n约 \(String(format: "%.1f", m.sizeGB)) GB；切换后缓存清空，首次请求需重建")
         Task.detached(priority: .userInitiated) {
             let msg = ServerAPI.switchModel(m)

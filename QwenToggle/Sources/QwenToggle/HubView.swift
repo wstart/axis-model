@@ -55,7 +55,11 @@ struct HubView: View {
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
                 Text(s.download.repo.split(separator: "/").last.map(String.init) ?? "")
-                    .font(.system(size: 11, weight: .medium)).lineLimit(1)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 240, alignment: .leading)
+                    .help(s.download.repo)
                 Spacer()
                 Text(String(format: "%.1f / %.1f GB · %.1f MB/s",
                             s.download.sizeGB, s.download.totalGB, s.download.speedMBps))
@@ -108,7 +112,11 @@ struct HubView: View {
 
     private func row(_ m: HubModel) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(m.shortName).font(.system(size: 12)).lineLimit(1)
+            Text(m.shortName)
+                .font(.system(size: 12))
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+                .help(m.id)
             HStack(spacing: 8) {
                 Label("\(fmt(m.downloads))", systemImage: "arrow.down.circle")
                     .font(.system(size: 9)).foregroundStyle(.secondary)
@@ -127,8 +135,11 @@ struct HubView: View {
     private var detailPane: some View {
         VStack(alignment: .leading, spacing: 10) {
             if let id = selected {
-                Text(id).font(.system(size: 12, weight: .semibold))
-                    .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                Text(id)
+                    .font(.system(size: 12, weight: .semibold))
+                    .textSelection(.enabled)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
                 if loadingInfo {
                     HStack { ProgressView().controlSize(.small); Text("读取仓库信息…").font(.system(size: 11)) }
                 } else if let i = info {

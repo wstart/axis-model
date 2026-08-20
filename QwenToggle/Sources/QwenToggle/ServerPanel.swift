@@ -65,6 +65,7 @@ struct ServerPanel: View {
                         } label: {
                             HStack {
                                 if m.id == s.currentModel { Image(systemName: "checkmark") }
+                                // 菜单里空间宽松，给完整名 + 体积
                                 Text("\(m.id)  ·  \(String(format: "%.1f", m.sizeGB))GB")
                             }
                         }
@@ -72,15 +73,44 @@ struct ServerPanel: View {
                     Divider()
                     Button("刷新列表") { s.refreshModels() }
                 } label: {
-                    Text(s.currentModel.isEmpty ? "选择模型" : s.currentModel)
+                    Text(Self.shortModelName(s.currentModel))
                         .font(.system(size: 11))
                         .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 .menuStyle(.borderlessButton)
-                .fixedSize()
+                .frame(maxWidth: 210, alignment: .leading)   // 不再 fixedSize，避免撑破面板
+                .help(s.currentModel)                        // 完整名放悬停提示
             }
-            Spacer()
+            Spacer(minLength: 0)
         }
+    }
+
+    /// 模型名可能很长（如 Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-mlx-8bit），
+    /// 直接显示会把菜单撑破。保留最能区分的部分：系列 + 规模 + 量化 + 关键标记。
+    static func shortModelName(_ raw: String) -> String {
+        if raw.isEmpty { return "选择模型" }
+        if raw.count <= 26 { return raw }
+
+        let lower = raw.lowercased()
+        var parts: [String] = []
+
+        // 系列与规模，如 Qwen3.6-35B-A3B
+        if let m = raw.range(of: #"[Qq]wen[\d.]+-\d+B(-A\d+B)?"#, options: .regularExpression) {
+            parts.append(String(raw[m]))
+        } else {
+            parts.append(String(raw.prefix(14)))
+        }
+        // 关键标记
+        if lower.contains("abliterated") || lower.contains("uncensored") { parts.append("去围栏") }
+        if lower.contains("instruct") { parts.append("Inst") }
+        // 量化档位
+        if let q = raw.range(of: #"(?i)(\d+(\.\d+)?bit|bf16|mxfp\d|oQ\d|OptiQ[-\w]*)"#,
+                             options: .regularExpression) {
+            parts.append(String(raw[q]))
+        }
+        let short = parts.joined(separator: "·")
+        return short.count < raw.count ? short : String(raw.prefix(24)) + "…"
     }
 
     // 指标区
