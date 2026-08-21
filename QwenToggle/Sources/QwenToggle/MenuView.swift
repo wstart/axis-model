@@ -304,6 +304,14 @@ struct MenuView: View {
 
             Spacer()
 
+            Text(AppVersion.display)
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .help(AppVersion.detail)
+                .textSelection(.enabled)
+
+            Spacer()
+
             Button {
                 NSApplication.shared.terminate(nil)
             } label: {

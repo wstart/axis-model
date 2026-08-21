@@ -8,6 +8,16 @@ BUILD_DIR=".build/release"
 APP_DIR="$APP_NAME.app"
 DEST="${1:-.}"   # 可传入安装目录，默认当前目录
 
+# 版本号取自 git：提交数自增作小版本，短 SHA 直接对应到 commit。
+# 用户报一句版本号就能定位到确切构建，跨机器排查时省掉一轮来回。
+COUNT=$(git rev-list --count HEAD 2>/dev/null || echo 0)
+SHA=$(git rev-parse --short HEAD 2>/dev/null || echo unknown)
+DIRTY=$(git status --porcelain 2>/dev/null | head -1)
+[ -n "$DIRTY" ] && SHA="$SHA+"          # 带未提交改动，标个加号免得对不上
+VERSION="1.0.$COUNT"
+BUILD_DATE=$(date +%Y-%m-%d)
+echo "▸ 版本 $VERSION ($SHA)"
+
 echo "▸ 编译 (release)…"
 swift build -c release
 
@@ -16,7 +26,7 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BUILD_DIR/$APP_NAME" "$APP_DIR/Contents/MacOS/$APP_NAME"
 
-cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
+cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -24,8 +34,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key>            <string>QwenToggle</string>
     <key>CFBundleDisplayName</key>     <string>本地模型开关</string>
     <key>CFBundleIdentifier</key>      <string>local.qwentoggle</string>
-    <key>CFBundleVersion</key>         <string>1.0</string>
-    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key>         <string>$SHA</string>
+    <key>CFBundleShortVersionString</key><string>$VERSION</string>
+    <key>AXBuildDate</key>             <string>$BUILD_DATE</string>
     <key>CFBundlePackageType</key>     <string>APPL</string>
     <key>CFBundleExecutable</key>      <string>QwenToggle</string>
     <key>LSMinimumSystemVersion</key>  <string>14.0</string>
