@@ -8,8 +8,6 @@ import AppKit
 struct HubView: View {
     @ObservedObject var s: MLXServerController
     @State private var input = ""
-    @State private var resolved: (repo: String, info: HubRepoInfo)?
-    @State private var resolving = false
     @State private var message: String?
     @State private var isError = false
     @State private var localMessage: String?
@@ -43,31 +41,32 @@ struct HubView: View {
 
     private var pasteSection: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Label("粘贴模型链接", systemImage: "link")
+            Label("下载模型", systemImage: "arrow.down.circle")
                 .font(.system(size: 13, weight: .semibold))
-            Text("在 hf-mirror.com 找到模型后，把地址栏或仓库名粘贴到这里")
+            Text("输入模型名或粘贴 hf-mirror 链接，回车直接开始下载")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
 
             HStack(spacing: 8) {
-                TextField("https://hf-mirror.com/mlx-community/…  或  owner/name",
-                          text: $input)
+                TextField("mlx-community/Qwen3.6-35B-A3B-8bit", text: $input)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12))
-                    .onSubmit { resolve() }
+                    .onSubmit { startDownload() }
                 Button {
-                    if let s = NSPasteboard.general.string(forType: .string) {
-                        input = s.trimmingCharacters(in: .whitespacesAndNewlines)
-                        resolve()
+                    if let c = NSPasteboard.general.string(forType: .string) {
+                        input = c.trimmingCharacters(in: .whitespacesAndNewlines)
+                        startDownload()
                     }
                 } label: { Image(systemName: "doc.on.clipboard") }
-                    .help("从剪贴板粘贴并解析")
-                Button("查询") { resolve() }
-                    .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty || resolving)
-                if resolving { ProgressView().controlSize(.small) }
+                    .help("粘贴并立即下载")
+                Button("下载") { startDownload() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty
+                              || s.download.running)
             }
 
-            if let r = resolved {
-                resultCard(r.repo, r.info)
+            if s.download.running {
+                Text("已有下载在进行，完成后再试")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             if let m = message {
                 Text(m)
@@ -76,36 +75,6 @@ struct HubView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
-    }
-
-    private func resultCard(_ repo: String, _ info: HubRepoInfo) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(repo)
-                .font(.system(size: 12, weight: .medium))
-                .textSelection(.enabled)
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 16) {
-                stat("体积", String(format: "%.1f GB", info.sizeGB))
-                stat("文件", "\(info.files)")
-                stat("格式", info.mlxReady ? "MLX ✓" : "非 MLX ✗")
-            }
-            if !info.mlxReady {
-                Text("缺少 config.json 或 safetensors，本服务无法加载。请在 hf-mirror 上找 mlx-community 的版本。")
-                    .font(.system(size: 10)).foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Button {
-                download(repo)
-            } label: {
-                Label("下载到本地", systemImage: "arrow.down.circle.fill")
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(s.download.running || !info.mlxReady)
-        }
-        .padding(12)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
     }
 
     // MARK: 常用模型
@@ -121,9 +90,9 @@ struct HubView: View {
                         Text(desc).font(.system(size: 10)).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("查询") { input = repo; resolve() }
+                    Button("下载") { input = repo; startDownload() }
                         .controlSize(.small)
-                        .disabled(resolving)
+                        .disabled(s.download.running)
                 }
                 .padding(.vertical, 3)
             }
@@ -242,40 +211,22 @@ struct HubView: View {
 
     // MARK: 动作
 
-    private func resolve() {
+    /// 直接开下，不做前置校验——hfgrab 自己会查元数据、算体积、
+    /// 遇到卡死会重启续传；仓库不存在时它也会报错，没必要多一次往返。
+    private func startDownload() {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        resolving = true
-        resolved = nil
-        message = nil
-        LogStore.shared.log(.info, "查询模型：\(text)")
+        message = "正在启动…"
+        isError = false
+        LogStore.shared.log(.info, "开始下载：\(text)")
         Task.detached(priority: .userInitiated) {
-            let r = ServerAPI.hubResolve(text)
+            let r = ServerAPI.hubDownload(text)
             await MainActor.run {
-                resolving = false
-                if let e = r.error {
-                    isError = true
-                    message = "查询失败：\(e)"
-                    LogStore.shared.log(.error, "查询失败：\(e)", detail: text)
-                } else {
-                    resolved = (r.repo, r.info)
-                    LogStore.shared.log(.success,
-                        String(format: "%@ · %.1f GB · %@", r.repo, r.info.sizeGB,
-                               r.info.mlxReady ? "MLX ✓" : "非 MLX ✗"))
-                }
+                message = r
+                isError = !r.contains("已开始")
+                LogStore.shared.log(isError ? .error : .success, r)
             }
         }
     }
 
-    private func download(_ repo: String) {
-        message = "正在启动…"
-        isError = false
-        Task.detached(priority: .userInitiated) {
-            let r = ServerAPI.hubDownload(repo)
-            await MainActor.run {
-                message = r
-                isError = !r.contains("已开始")
-            }
-        }
-    }
 }

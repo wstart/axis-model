@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import subprocess
 import threading
 import time
@@ -116,43 +117,48 @@ def repo_info(repo_id: str) -> dict[str, Any]:
 # ---------------- 下载 ----------------
 
 class Downloader:
-    """一次只跑一个下载任务，进度由目录体积推算。
+    """一次只跑一个下载任务。
 
-    用 hfd.sh + aria2c 走 hf-mirror：aria2c 多线程分片，
-    比单连接的 hf CLI 稳得多——之前直连那次就是连接掉光后进程僵死不重试。
+    改用内嵌的 hfgrab 而非外部 hfd.sh：后者没有卡死检测，
+    实测遇到过进程还活着、连接却归零、一个字节不再落盘的情况，
+    只看进程存活会把卡死当成正常，白等几小时。
+    hfgrab 按目录体积增长判断存活，停滞超阈值自动重启续传。
     """
 
     def __init__(self, hfd_path: str, dest_root: str):
-        self.hfd = hfd_path
+        # hfd_path 保留只为兼容旧调用，实际不再使用
         self.dest_root = Path(dest_root).expanduser()
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
         self.state: dict[str, Any] = {"status": "idle"}
         self._log_path: Path | None = None
+        self._script = str(Path(__file__).parent / "hfgrab.py")
 
     def available(self) -> bool:
-        return Path(self.hfd).exists() and shutil.which("aria2c") is not None
+        return Path(self._script).exists() and shutil.which("aria2c") is not None
 
     def start(self, repo_id: str, total_gb: float = 0.0) -> dict[str, Any]:
         with self.lock:
             if self.proc and self.proc.poll() is None:
                 return {"ok": False, "error": f"已有下载在进行：{self.state.get('repo')}"}
             if not self.available():
-                return {"ok": False, "error": "缺少 hfd.sh 或 aria2c"}
+                return {"ok": False, "error": "缺少 aria2c（brew install aria2）"}
 
             name = repo_id.split("/")[-1]
             dest = self.dest_root / name
-            dest.mkdir(parents=True, exist_ok=True)
-            self._log_path = dest.parent / f".dl-{name}.log"
+            self.dest_root.mkdir(parents=True, exist_ok=True)
+            self._log_path = self.dest_root / f".dl-{name}.log"
 
             env = dict(os.environ)
-            env["HF_ENDPOINT"] = HF_MIRROR          # 下载走镜像
-            cmd = ["bash", self.hfd, repo_id,
-                   "--local-dir", str(dest),
-                   "--tool", "aria2c", "-x", "8", "-j", "5"]
+            env["HF_ENDPOINT"] = HF_MIRROR
+            env["PYTHONUNBUFFERED"] = "1"
+            cmd = [sys.executable, self._script, repo_id,
+                   "-o", str(self.dest_root), "-x", "8", "-j", "5",
+                   "--stall", "120", "--max-restarts", "10"]
             log = open(self._log_path, "wb")
             self.proc = subprocess.Popen(cmd, cwd=str(self.dest_root), env=env,
-                                         stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+                                         stdout=log, stderr=log,
+                                         stdin=subprocess.DEVNULL)
             self.state = {"status": "running", "repo": repo_id, "dest": str(dest),
                           "total_gb": total_gb, "started": time.time(),
                           "last_size": 0, "last_change": time.time()}
@@ -173,8 +179,7 @@ class Downloader:
 
             size = self._dir_gb(st["dest"])
             now = time.time()
-            # 体积有增长才算活着——之前踩过进程还在但一个字节都不下的坑，
-            # 只看进程存活会把卡死误报成正常。
+            # 体积有增长才算活着——只看进程存活会把卡死误报成正常
             if size > st.get("last_size", 0):
                 self.state["last_size"] = size
                 self.state["last_change"] = now
@@ -182,8 +187,7 @@ class Downloader:
 
             alive = self.proc is not None and self.proc.poll() is None
             if not alive:
-                # du 给的是 GiB，HF API 的 total_gb 是十进制 GB，
-                # 直接比会把完整下载误判成中断（34.3 GiB vs 36.85 GB）。
+                # du 给的是 GiB，HF API 的 total_gb 是十进制 GB，必须换算再比
                 total_gib = (st.get("total_gb") or 0) * 1e9 / (1024 ** 3)
                 self.state["status"] = ("done" if total_gib and size >= total_gib * 0.97
                                         else "stopped")
@@ -192,14 +196,15 @@ class Downloader:
                 return st
 
             elapsed = max(1.0, now - st["started"])
+            total_gib = (st["total_gb"] * 1e9) / (1024 ** 3) if st.get("total_gb") else 0
             st.update({
                 "size_gb": size,
-                "percent": round(size / ((st["total_gb"] * 1e9) / (1024 ** 3)) * 100, 1)
-                           if st.get("total_gb") else None,
+                "percent": round(size / total_gib * 100, 1) if total_gib else None,
                 "speed_mbps": round(size * 1024 / elapsed, 1),
                 "elapsed_s": round(elapsed),
                 "stalled_s": round(stalled),
-                "warning": "疑似卡死（超过 5 分钟无进展）" if stalled > 300 else None,
+                # hfgrab 自己会重启续传，这里只在长时间无果时提示
+                "warning": "长时间无进展，hfgrab 正在重试" if stalled > 300 else None,
             })
             return st
 
@@ -211,6 +216,9 @@ class Downloader:
                     self.proc.wait(timeout=10)
                 except Exception:
                     self.proc.kill()
+                # hfgrab 会拉起 aria2c 子进程，一并清掉
+                subprocess.run(["pkill", "-f", "aria2c --input-file"],
+                               capture_output=True)
                 self.state["status"] = "stopped"
                 return {"ok": True, "message": "已停止（断点保留，可重新开始续传）"}
             return {"ok": False, "error": "当前没有下载任务"}
