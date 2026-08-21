@@ -230,8 +230,14 @@ final class MLXServerController: ObservableObject {
                         self.modelLoadSeconds = Date().timeIntervalSince(t)
                         self.log.log(.success,
                             String(format: "MLX 服务就绪，耗时 %.1f 秒", self.modelLoadSeconds ?? 0))
+                    } else {
+                        // 非用户发起的重启（launchd 拉起、手动 kickstart）此前不记日志，
+                        // 于是中断时那句报错永远停在日志末尾，看起来像一直没恢复。
+                        self.log.log(.success, "服务已恢复")
                     }
                     self.starting = false
+                } else if !ok && self.wasRunning {
+                    self.log.log(.warn, "服务连接中断", detail: "正在重启或已停止，恢复后会自动接上")
                 }
                 self.wasRunning = ok
                 self.running = ok
