@@ -759,8 +759,10 @@ class Handler(BaseHTTPRequestHandler):
                         gb = hub.repo_info(rp).get("size_gb", 0.0)
                         if gb and DOWNLOADER.state.get("repo") == rp:
                             DOWNLOADER.state["total_gb"] = gb
-                    except Exception:
-                        pass
+                            print(f"[下载] 体积已确认 {rp}: {gb} GB", flush=True)
+                    except Exception as e:
+                        # 拿不到只是进度条少个分母，下载本身不受影响
+                        print(f"[下载] 体积查询失败 {rp}: {e}", flush=True)
                 threading.Thread(target=_fill_size, daemon=True).start()
             self._json(r)
             return

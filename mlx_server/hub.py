@@ -23,6 +23,11 @@ from pathlib import Path
 from typing import Any
 
 HF_MIRROR = "https://hf-mirror.com"
+
+
+def _log(msg: str) -> None:
+    """下载流程此前全程静默，出问题时服务端日志里一行线索都没有。"""
+    print(f"[下载] {msg}", flush=True)
 HF_OFFICIAL = "https://huggingface.co"
 # 依次尝试：镜像优先，不可达时回退官方
 API_HOSTS = [HF_MIRROR, HF_OFFICIAL]
@@ -140,8 +145,10 @@ class Downloader:
     def start(self, repo_id: str, total_gb: float = 0.0) -> dict[str, Any]:
         with self.lock:
             if self.proc and self.proc.poll() is None:
+                _log(f"拒绝 {repo_id}：已有下载在进行（{self.state.get('repo')}）")
                 return {"ok": False, "error": f"已有下载在进行：{self.state.get('repo')}"}
             if not self.available():
+                _log(f"拒绝 {repo_id}：缺少 aria2c")
                 return {"ok": False, "error": "缺少 aria2c（brew install aria2）"}
 
             name = repo_id.split("/")[-1]
@@ -162,6 +169,8 @@ class Downloader:
             self.state = {"status": "running", "repo": repo_id, "dest": str(dest),
                           "total_gb": total_gb, "started": time.time(),
                           "last_size": 0, "last_change": time.time()}
+            _log(f"启动 {repo_id} → {dest}")
+            _log(f"  镜像 {env['HF_ENDPOINT']} · pid {self.proc.pid} · 明细 {self._log_path}")
             return {"ok": True, "repo": repo_id, "dest": str(dest)}
 
     def _dir_gb(self, p: str) -> float:
@@ -191,6 +200,15 @@ class Downloader:
                 total_gib = (st.get("total_gb") or 0) * 1e9 / (1024 ** 3)
                 self.state["status"] = ("done" if total_gib and size >= total_gib * 0.97
                                         else "stopped")
+                # 轮询每 2 秒一次，只在跃迁那一下打日志
+                rc = self.proc.returncode if self.proc else "?"
+                took = int(time.time() - st.get("started", time.time()))
+                if self.state["status"] == "done":
+                    _log(f"完成 {st.get('repo')} · {size} GiB · 耗时 {took}s")
+                else:
+                    _log(f"中断 {st.get('repo')} · 已下 {size} GiB"
+                         f"（预期 {total_gib:.2f} GiB）· 退出码 {rc} · 耗时 {took}s")
+                    _log(f"  末尾日志: {self.tail_log(3).strip()[:300]}")
                 st = dict(self.state)
                 st["size_gb"] = size
                 return st
@@ -199,7 +217,8 @@ class Downloader:
             total_gib = (st["total_gb"] * 1e9) / (1024 ** 3) if st.get("total_gb") else 0
             st.update({
                 "size_gb": size,
-                "percent": round(size / total_gib * 100, 1) if total_gib else None,
+                # du 的 GiB 含块对齐开销，除以 HF 的十进制 GB 会略微超过 100，夹住
+                "percent": min(100.0, round(size / total_gib * 100, 1)) if total_gib else None,
                 "speed_mbps": round(size * 1024 / elapsed, 1),
                 "elapsed_s": round(elapsed),
                 "stalled_s": round(stalled),
@@ -220,6 +239,7 @@ class Downloader:
                 subprocess.run(["pkill", "-f", "aria2c --input-file"],
                                capture_output=True)
                 self.state["status"] = "stopped"
+                _log(f"手动停止 {self.state.get('repo')}")
                 return {"ok": True, "message": "已停止（断点保留，可重新开始续传）"}
             return {"ok": False, "error": "当前没有下载任务"}
 

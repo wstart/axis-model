@@ -129,7 +129,7 @@ enum ServerAPI {
         var errText: String?
         URLSession.shared.dataTask(with: req) { data, resp, err in
             defer { sem.signal() }
-            if let e = err { errText = e.localizedDescription; return }
+            if let e = err { errText = Self.describe(e); return }
             guard let data else { errText = "响应为空"; return }
             if let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 result = j
@@ -145,6 +145,22 @@ enum ServerAPI {
             return (nil, "等待超时（\(Int(timeout))秒）")
         }
         return (result, errText)
+    }
+
+    /// URLSession 的系统文案（「无法连接到服务器」）不告诉用户该做什么。
+    /// 连接类错误绝大多数是服务正在重启（加载 35B 模型要几十秒），提示等待即可。
+    private static func describe(_ e: Error) -> String {
+        let ns = e as NSError
+        guard ns.domain == NSURLErrorDomain else { return e.localizedDescription }
+        switch ns.code {
+        case NSURLErrorCannotConnectToHost, NSURLErrorNetworkConnectionLost,
+             NSURLErrorNotConnectedToInternet:
+            return "服务未运行或正在重启（加载模型约需 30 秒），稍候重试"
+        case NSURLErrorTimedOut:
+            return "服务无响应（可能正忙于推理），稍后重试"
+        default:
+            return e.localizedDescription
+        }
     }
 
     static func health() -> Bool {
