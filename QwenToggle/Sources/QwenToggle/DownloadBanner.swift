@@ -9,6 +9,7 @@ struct DownloadBanner: View {
     @ObservedObject var s: MLXServerController
     /// 主面板里紧凑显示，对话框里可以宽松些
     var compact: Bool = false
+    @State private var showLog = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -25,11 +26,8 @@ struct DownloadBanner: View {
                     .font(.system(size: 9.5))
                     .foregroundStyle(.orange)
             }
-            if !compact, !s.download.lastLogLine.isEmpty {
-                Text(s.download.lastLogLine)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1).truncationMode(.middle)
+            if !s.download.log.isEmpty {
+                logSection
             }
         }
         .padding(.horizontal, compact ? 0 : 14)
@@ -76,6 +74,48 @@ struct DownloadBanner: View {
             }
         }
     }
+
+    /// 子进程的原始输出。停止时默认展开：那是最需要看到原因的时刻。
+    private var logSection: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 4) {
+                Button {
+                    showLog.toggle()
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 7))
+                        Text("下载明细")
+                            .font(.system(size: 9.5))
+                    }
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                if !expanded {
+                    Text(s.download.lastLogLine)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+            }
+            if expanded {
+                ScrollView {
+                    Text(s.download.log)
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxHeight: compact ? 96 : 150)
+                .padding(6)
+                .background(RoundedRectangle(cornerRadius: 4)
+                    .fill(Color.secondary.opacity(0.08)))
+            }
+        }
+    }
+
+    private var expanded: Bool { showLog || s.download.status == "stopped" }
 
     private var bar: some View {
         GeometryReader { g in

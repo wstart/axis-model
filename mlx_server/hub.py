@@ -25,6 +25,37 @@ from typing import Any
 HF_MIRROR = "https://hf-mirror.com"
 
 
+def system_proxy() -> dict[str, str]:
+    """读 macOS 的系统代理设置，转成命令行程序认的环境变量。
+
+    图形程序（URLSession）会自动读系统代理，命令行程序不会——urllib 和
+    aria2c 只认 http_proxy / https_proxy。用户在终端里能跑是因为 shell
+    配置里 export 过，而 launchd 起的服务什么都没有，于是同一台机器上
+    「命令行能下、界面下不了」。这里把系统设置补回子进程环境。
+    """
+    try:
+        out = subprocess.run(["scutil", "--proxy"], capture_output=True,
+                             text=True, timeout=5).stdout
+    except Exception:
+        return {}
+
+    def field(k: str) -> str:
+        m = re.search(rf"^\s*{k}\s*:\s*(\S+)\s*$", out, re.M)
+        return m.group(1) if m else ""
+
+    env: dict[str, str] = {}
+    for scheme, en, host, port in (("http", "HTTPEnable", "HTTPProxy", "HTTPPort"),
+                                   ("https", "HTTPSEnable", "HTTPSProxy", "HTTPSPort")):
+        if field(en) == "1" and field(host) and field(port):
+            env[f"{scheme}_proxy"] = f"http://{field(host)}:{field(port)}"
+    if field("SOCKSEnable") == "1" and field("SOCKSProxy") and field("SOCKSPort"):
+        env["all_proxy"] = f"socks5://{field('SOCKSProxy')}:{field('SOCKSPort')}"
+    if env:
+        # 本机地址别绕代理，否则回环请求会被打到代理上
+        env["no_proxy"] = "localhost,127.0.0.1,::1"
+    return env
+
+
 def _log(msg: str) -> None:
     """下载流程此前全程静默，出问题时服务端日志里一行线索都没有。"""
     print(f"[下载] {msg}", flush=True)
@@ -157,8 +188,11 @@ class Downloader:
             self._log_path = self.dest_root / f".dl-{name}.log"
 
             env = dict(os.environ)
-            env["HF_ENDPOINT"] = HF_MIRROR
+            env.setdefault("HF_ENDPOINT", HF_MIRROR)
             env["PYTHONUNBUFFERED"] = "1"
+            # 已经显式设过的不覆盖，用户的选择优先
+            proxies = {k: v for k, v in system_proxy().items() if k not in env}
+            env.update(proxies)
             cmd = [sys.executable, self._script, repo_id,
                    "-o", str(self.dest_root), "-x", "8", "-j", "5",
                    "--stall", "120", "--max-restarts", "10"]
@@ -171,6 +205,7 @@ class Downloader:
                           "last_size": 0, "last_change": time.time()}
             _log(f"启动 {repo_id} → {dest}")
             _log(f"  镜像 {env['HF_ENDPOINT']} · pid {self.proc.pid} · 明细 {self._log_path}")
+            _log(f"  代理 {proxies.get('https_proxy') or proxies.get('all_proxy') or '直连'}")
             return {"ok": True, "repo": repo_id, "dest": str(dest)}
 
     def _dir_gb(self, p: str) -> float:
@@ -243,7 +278,7 @@ class Downloader:
                 return {"ok": True, "message": "已停止（断点保留，可重新开始续传）"}
             return {"ok": False, "error": "当前没有下载任务"}
 
-    def tail_log(self, n: int = 12) -> str:
+    def tail_log(self, n: int = 40) -> str:   # 界面要展开看，给足行数
         if not self._log_path or not self._log_path.exists():
             return ""
         try:
