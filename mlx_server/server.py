@@ -744,9 +744,19 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": False,
                             "error": "需要 owner/name 形式，或直接粘贴模型页链接"}, 400)
                 return
-            info = hub.repo_info(repo)
-            r = DOWNLOADER.start(repo, info.get("size_gb", 0.0))
-            r["info"] = info
+            # 不在这里查 repo_info：那是一次网络往返，大仓库（如 73 个文件、
+            # 159 GB）会拖到客户端超时，而 hfgrab 启动后自己就会查元数据。
+            # 体积改为后台补，拿不到也不影响下载，只是进度条少个分母。
+            r = DOWNLOADER.start(repo, 0.0)
+            if r.get("ok"):
+                def _fill_size(rp: str = repo):
+                    try:
+                        gb = hub.repo_info(rp).get("size_gb", 0.0)
+                        if gb and DOWNLOADER.state.get("repo") == rp:
+                            DOWNLOADER.state["total_gb"] = gb
+                    except Exception:
+                        pass
+                threading.Thread(target=_fill_size, daemon=True).start()
             self._json(r)
             return
 

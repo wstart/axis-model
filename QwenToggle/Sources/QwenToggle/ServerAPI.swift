@@ -359,9 +359,14 @@ extension ServerAPI {
     }
 
     static func hubDownload(_ repo: String) -> String {
-        guard let j = post("/hub/download", ["repo": repo], timeout: 60) else { return "无响应" }
+        // 用 postDetailed：普通 post 把超时、连不上、返回非 JSON 三类失败
+        // 统统变成 nil，上层只能报「无响应」，出问题毫无线索。
+        let r = postDetailed("/hub/download", ["repo": repo], timeout: 60)
+        guard let j = r.json else {
+            return "启动失败：\(r.error ?? "服务无响应，确认 MLX 服务在运行")"
+        }
         if (j["ok"] as? Bool) == true { return "已开始下载 \(repo)" }
-        return (j["error"] as? String) ?? "下载启动失败"
+        return (j["error"] as? String) ?? "下载启动失败（服务端未说明原因）"
     }
 
     static func hubStop() -> String {
