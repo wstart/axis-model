@@ -20,7 +20,7 @@ struct HubView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if s.download.running { downloadBar; Divider() }
+            if s.download.active { DownloadBanner(s: s); Divider() }
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     pasteSection
@@ -170,37 +170,6 @@ struct HubView: View {
     }
 
     // MARK: 下载进度
-
-    private var downloadBar: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text(s.download.repo.split(separator: "/").last.map(String.init) ?? "")
-                    .font(.system(size: 11, weight: .medium))
-                    .lineLimit(1).truncationMode(.middle)
-                    .frame(maxWidth: 220, alignment: .leading)
-                    .help(s.download.repo)
-                Spacer()
-                Text(String(format: "%.1f / %.1f GB · %.1f MB/s",
-                            s.download.sizeGB, s.download.totalGB, s.download.speedMBps))
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                Button("停止") { s.stopDownload() }.controlSize(.small)
-            }
-            GeometryReader { g in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(Color.secondary.opacity(0.15))
-                    Capsule().fill(Color.accentColor)
-                        .frame(width: max(2, g.size.width * min(1, s.download.percent / 100)))
-                }
-            }
-            .frame(height: 4)
-            if let w = s.download.warning {
-                Text(w).font(.system(size: 10)).foregroundStyle(.orange)
-            }
-        }
-        .padding(.horizontal, 14).padding(.vertical, 9)
-    }
 
     private func stat(_ k: String, _ v: String) -> some View {
         VStack(alignment: .leading, spacing: 1) {

@@ -193,6 +193,7 @@ final class MLXServerController: ObservableObject {
                 if self.download != d { self.download = d }
                 // 状态跃迁时记一笔，下载完自动刷新可用模型列表
                 if d.status != self.lastDownloadStatus {
+                    if d.status == "running" { self.downloadDismissed = false }
                     if d.status == "done" {
                         self.log.log(.success, "下载完成：\(d.repo)")
                         self.refreshModels()
@@ -249,7 +250,16 @@ final class MLXServerController: ObservableObject {
         }
     }
 
+    /// 终态横幅被用户收起。新下载一开始会自动复位。
+    @Published var downloadDismissed = false
+
+    /// 主面板要不要显示下载横幅
+    var showDownload: Bool { download.active && !downloadDismissed }
+
+    func dismissDownload() { downloadDismissed = true }
+
     func startDownload(_ repo: String) {
+        downloadDismissed = false
         log.log(.info, "开始下载 \(repo)", detail: "走 hf-mirror.com + aria2c 多线程")
         Task.detached(priority: .userInitiated) {
             let msg = ServerAPI.hubDownload(repo)

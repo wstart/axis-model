@@ -335,8 +335,38 @@ struct DownloadState: Sendable, Equatable {
     var percent: Double = 0
     var speedMBps: Double = 0
     var elapsed: Int = 0
+    var stalled: Int = 0
     var warning: String?
+    var log: String = ""             // hfgrab 的原始输出，用于展示明细
     var running: Bool { status == "running" }
+    /// 有内容可展示：下载中，或刚结束还没被用户关掉
+    var active: Bool { status != "idle" && !repo.isEmpty }
+
+    var name: String { repo.split(separator: "/").last.map(String.init) ?? repo }
+
+    /// hfgrab 最后一行有效输出，比百分比更能说明"此刻在干什么"
+    var lastLogLine: String {
+        log.split(separator: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .last { !$0.isEmpty } ?? ""
+    }
+
+    /// 按当前速度估算剩余时间。速度为 0 时不猜。
+    var etaText: String? {
+        guard running, speedMBps > 0.05, totalGB > 0 else { return nil }
+        let remainMB = max(0, (totalGB - sizeGB)) * 1024
+        let sec = Int(remainMB / speedMBps)
+        guard sec > 0, sec < 86400 * 2 else { return nil }
+        if sec < 60 { return "剩余 \(sec) 秒" }
+        if sec < 3600 { return "剩余 \(sec / 60) 分" }
+        return "剩余 \(sec / 3600) 小时 \(sec % 3600 / 60) 分"
+    }
+
+    var elapsedText: String {
+        if elapsed < 60 { return "\(elapsed) 秒" }
+        if elapsed < 3600 { return "\(elapsed / 60) 分 \(elapsed % 60) 秒" }
+        return "\(elapsed / 3600) 小时 \(elapsed % 3600 / 60) 分"
+    }
 }
 
 extension ServerAPI {
@@ -400,7 +430,9 @@ extension ServerAPI {
         s.percent = j["percent"] as? Double ?? 0
         s.speedMBps = j["speed_mbps"] as? Double ?? 0
         s.elapsed = j["elapsed_s"] as? Int ?? 0
+        s.stalled = j["stalled_s"] as? Int ?? 0
         s.warning = j["warning"] as? String
+        s.log = j["log"] as? String ?? ""
         return s
     }
 }

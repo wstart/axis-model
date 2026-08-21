@@ -12,11 +12,17 @@ struct QwenToggleApp: App {
             MenuView(c: controller, s: server)
                 .onAppear { controller.start() }
         } label: {
-            // 下载中换成下载图标，菜单收起时也知道有任务在跑；
-            // 否则服务在跑显示实心 cpu
-            Image(systemName: server.download.running
-                  ? "arrow.down.circle.fill"
-                  : ((server.running || controller.modelLoaded) ? "cpu.fill" : "cpu"))
+            // 下载中直接把百分比写在菜单栏上：这是唯一不用点开就能看到的
+            // 位置，否则用户得先点开菜单才知道下载到哪了。
+            if server.download.running {
+                HStack(spacing: 2) {
+                    Image(systemName: "arrow.down.circle.fill")
+                    Text(String(format: "%.0f%%", server.download.percent))
+                }
+            } else {
+                Image(systemName: (server.running || controller.modelLoaded)
+                      ? "cpu.fill" : "cpu")
+            }
         }
         .menuBarExtraStyle(.window)
 

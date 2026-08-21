@@ -32,6 +32,10 @@ struct ServerPanel: View {
                 }
             }
 
+            if s.showDownload {
+                DownloadBanner(s: s, compact: true)
+            }
+
             if s.running {
                 modelPicker
                 if let m = loadMessage {
