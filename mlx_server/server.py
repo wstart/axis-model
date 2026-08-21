@@ -32,6 +32,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+# 必须在 import mlx_lm 之前设：huggingface_hub 在导入时就读取 HF_ENDPOINT，
+# 之后再改环境变量对已初始化的客户端无效。
+# 这样连 mlx_lm.load() 传 repo id 时的自动下载也会走镜像。
+os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+
 import mlx.core as mx
 from mlx_lm import load
 from mlx_lm.generate import stream_generate

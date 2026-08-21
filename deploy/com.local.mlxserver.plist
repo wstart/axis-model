@@ -55,6 +55,9 @@
         <string>/Users/YOUR_USERNAME/.pyenv/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
         <key>PYTHONUNBUFFERED</key>
         <string>1</string>
+        <!-- 服务级注入：子进程全部继承，下载一律走镜像 -->
+        <key>HF_ENDPOINT</key>
+        <string>https://hf-mirror.com</string>
     </dict>
 
     <!-- 推理要吃满 GPU，别被降频 -->
