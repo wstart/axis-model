@@ -50,6 +50,7 @@ import hub
 from protocol import (
     to_chat_messages, to_template_tools, build_content_blocks,
     split_thinking, parse_tool_calls, strip_tool_calls,
+    StreamSplitter,
 )
 from stats import Stats
 
@@ -562,6 +563,11 @@ class Engine:
         if self.draft_model is not None and self.cfg.speculative:
             gen_kwargs["draft_model"] = self.draft_model
 
+        # 流式下发：HTTP 线程传进来一个回调，这里边生成边把可安全下发的
+        # 正文交出去。切分交给 StreamSplitter——半截 <tool_call> 不能当正文发。
+        emit = body.get("_emit")
+        splitter = StreamSplitter(in_think=self.cfg.enable_thinking) if emit else None
+
         for resp in stream_generate(
             self.model, self.tokenizer, **gen_kwargs
         ):
@@ -570,6 +576,16 @@ class Engine:
                 produced.append(resp.token)
             if resp.finish_reason == "length":
                 finish = "max_tokens"
+            if splitter is not None:
+                d = splitter.feed(resp.text)
+                if d:
+                    emit(d)
+        if splitter is not None:
+            d = splitter.flush()
+            if d:
+                emit(d)
+            # 告诉 HTTP 线程正文已流完，剩下的块（thinking / tool_use）走结尾
+            emit(None)
 
         raw = "".join(pieces)
         # 退回快照点，并记录与之对应的 token 序列（不含本轮提问与回复），
@@ -599,6 +615,7 @@ class Engine:
             "duration": round(elapsed, 2),
             "tps": round(out_tok / elapsed, 1) if elapsed > 0 else 0,
             "stream": bool(body.get("stream")),
+            "streamed_text": bool(emit),
             "stop_reason": stop,
             "sampling": {
                 "temperature": body.get("temperature", self.cfg.temperature),
@@ -969,52 +986,80 @@ class Handler(BaseHTTPRequestHandler):
             },
         })
 
-        # 先把整段生成出来再切块下发。
-        # 原因：工具调用的 XML 必须完整解析才能变成 tool_use block，
-        # 边生成边判断会把半截 <tool_call> 当正文发出去。
+        # 正文边生成边下发：工作线程通过 _emit 把 StreamSplitter 判定为安全的
+        # 增量丢进队列，这里取出来发。半截 <tool_call> 不会被当正文发出去。
         #
-        # 但首次建缓存要几分钟，这期间一个字节都不发，客户端会判定超时断开
-        # （日志里的 ConnectionResetError 就是这么来的）。
-        # 所以生成期间按 Anthropic 协议定期发 ping 保活。
+        # 首次建缓存要几分钟，这期间一个 token 都没有，客户端会判定超时断开
+        # （日志里的 ConnectionResetError 就是这么来的），所以空闲时发 ping 保活。
         holder: dict[str, Any] = {}
+        deltas: "queue.Queue[str | None]" = queue.Queue()
+        body["_emit"] = deltas.put
 
         def _run():
             try:
                 holder["result"] = ENGINE.submit(body)
             except Exception as e:      # noqa: BLE001
                 holder["error"] = e
+            finally:
+                deltas.put(None)        # 兜底：异常时也要放行下面的循环
 
         th = threading.Thread(target=_run, daemon=True)
         th.start()
+
+        text_idx = 0            # 正文块固定占 index 0
+        text_open = False
+        streamed = 0
         waited = 0.0
-        while th.is_alive():
-            th.join(timeout=5.0)
-            if th.is_alive():
-                waited += 5.0
+        try:
+            while True:
                 try:
+                    d = deltas.get(timeout=5.0)
+                except queue.Empty:
+                    if not th.is_alive():
+                        break
+                    waited += 5.0
                     self._sse("ping", {"type": "ping"})
-                except (BrokenPipeError, OSError):
-                    print(f"[流式] 客户端已断开（等待 {waited:.0f}s）", flush=True)
-                    return
+                    continue
+                if d is None:
+                    break
+                if not text_open:
+                    self._sse("content_block_start", {
+                        "type": "content_block_start", "index": text_idx,
+                        "content_block": {"type": "text", "text": ""},
+                    })
+                    text_open = True
+                self._sse("content_block_delta", {
+                    "type": "content_block_delta", "index": text_idx,
+                    "delta": {"type": "text_delta", "text": d},
+                })
+                streamed += len(d)
+        except (BrokenPipeError, OSError):
+            print(f"[流式] 客户端已断开（已发 {streamed} 字）", flush=True)
+            return
+
+        th.join()
         if holder.get("error"):
             raise holder["error"]
         result = holder["result"]
         blocks = result["content"]
 
-        idx = 0
+        if text_open:
+            self._sse("content_block_stop", {"type": "content_block_stop", "index": text_idx})
+
+        idx = 1 if text_open else 0
         for b in blocks:
             if b["type"] == "text":
+                # 正文已经流完了，这里跳过，避免重复下发
+                if text_open:
+                    continue
                 self._sse("content_block_start", {
                     "type": "content_block_start", "index": idx,
                     "content_block": {"type": "text", "text": ""},
                 })
-                text = b["text"]
-                step = 24
-                for i in range(0, len(text), step):
-                    self._sse("content_block_delta", {
-                        "type": "content_block_delta", "index": idx,
-                        "delta": {"type": "text_delta", "text": text[i:i + step]},
-                    })
+                self._sse("content_block_delta", {
+                    "type": "content_block_delta", "index": idx,
+                    "delta": {"type": "text_delta", "text": b["text"]},
+                })
                 self._sse("content_block_stop", {"type": "content_block_stop", "index": idx})
             elif b["type"] == "thinking":
                 self._sse("content_block_start", {
