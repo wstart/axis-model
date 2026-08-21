@@ -345,6 +345,7 @@ class Engine:
 
         self.model_path = str(p)
         self.model_id = model_id or p.name
+        self._load_error = None      # 换上来的模型能用了，别再挂着启动时的旧错误
         self.pool = CachePool(self.model, max_slots=16)
         self.memory = ReplyMemory()
         self.stats = Stats(context_dir=self.stats.context_dir)
