@@ -193,6 +193,10 @@ class Config:
 
 # ---------------- 推理引擎 ----------------
 
+class ModelNotLoaded(RuntimeError):
+    """待命模式下调推理接口。用独立类型，Handler 才能回 503 而不是 500。"""
+
+
 class Engine:
     """MLX 的 GPU stream 是线程本地的，模型加载和所有推理必须在同一个线程里做，
     否则换线程会报 "There is no Stream(gpu, N) in current thread"。
@@ -220,51 +224,60 @@ class Engine:
         self._worker = threading.Thread(target=self._run, name="mlx-worker", daemon=True)
         self._worker.start()
         self._ready.wait()
-        if self._load_error:
-            raise self._load_error
+        # 这里刻意不抛：抛出会让进程退出，launchd 每 15 秒重拉一次，
+        # 用户只看到「服务未运行」。待命着让他在界面里换个模型更有用。
 
     # 工作线程：加载 + 消费任务
     def _run(self):
         try:
-            print(f"[启动] 加载模型 {self.model_path}", flush=True)
-            t = time.time()
-            self.model, self.tokenizer = load(self.model_path)
-            self.pool = CachePool(self.model, max_slots=16)
-            self.loaded_at = time.time()
-            print(f"[启动] 加载完成，耗时 {self.loaded_at - t:.1f}s", flush=True)
-            # MTP 草稿模型：推测解码，用小头预测多个 token 再由主模型一次校验，
-            # 命中的部分直接跳过，等效于提高生成速度。
-            if self.draft_path:
-                try:
-                    td = time.time()
-                    self.draft_model, _ = load(self.draft_path)
-                    print(f"[启动] 草稿模型就绪（推测解码），耗时 {time.time()-td:.1f}s",
-                          flush=True)
-                except Exception as e:
-                    print(f"[警告] 草稿模型加载失败，退回普通解码：{e}", flush=True)
-                    self.draft_model = None
-            # 恢复上次存盘的前缀缓存，省掉重启后的冷启动
-            if self.cache_dir:
-                for m in self.pool.load_all(self.cache_dir):
-                    print(f"[缓存] 恢复 {m}", flush=True)
-                # 恢复完成后排一个预热任务：把各槽的公共前缀做成 base，
-                # 新项目首次请求就能接上，不必从零 prefill。
-                # 用后台线程投递，避免在工作线程里自己等自己。
-                threading.Thread(
-                    target=lambda: print(f"[缓存] {self.warmup_base()}", flush=True),
-                    daemon=True).start()
+            # 没有模型也要把服务起起来：下载模型的接口本身就跑在这个服务里，
+            # 没模型就退出的话，新机器上用户永远没法通过应用下载第一个模型。
+            if not self.model_path or not Path(self.model_path).expanduser().is_dir():
+                print(f"[启动] 无可用模型（{self.model_path or '未指定'}），进入待命模式："
+                      "管理接口可用，推理接口返回 503", flush=True)
+                self.model_path = ""
+            else:
+                print(f"[启动] 加载模型 {self.model_path}", flush=True)
+                t = time.time()
+                self.model, self.tokenizer = load(self.model_path)
+                self.pool = CachePool(self.model, max_slots=16)
+                self.loaded_at = time.time()
+                print(f"[启动] 加载完成，耗时 {self.loaded_at - t:.1f}s", flush=True)
+                # MTP 草稿模型：推测解码，用小头预测多个 token 再由主模型一次校验，
+                # 命中的部分直接跳过，等效于提高生成速度。
+                if self.draft_path:
+                    try:
+                        td = time.time()
+                        self.draft_model, _ = load(self.draft_path)
+                        print(f"[启动] 草稿模型就绪（推测解码），耗时 {time.time()-td:.1f}s",
+                              flush=True)
+                    except Exception as e:
+                        print(f"[警告] 草稿模型加载失败，退回普通解码：{e}", flush=True)
+                        self.draft_model = None
+                # 恢复上次存盘的前缀缓存，省掉重启后的冷启动
+                if self.cache_dir:
+                    for m in self.pool.load_all(self.cache_dir):
+                        print(f"[缓存] 恢复 {m}", flush=True)
+                    # 恢复完成后排一个预热任务：把各槽的公共前缀做成 base，
+                    # 新项目首次请求就能接上，不必从零 prefill。
+                    # 用后台线程投递，避免在工作线程里自己等自己。
+                    threading.Thread(
+                        target=lambda: print(f"[缓存] {self.warmup_base()}", flush=True),
+                        daemon=True).start()
         except Exception as e:
             self._load_error = e
+            print(f"[启动] 模型加载失败，进入待命模式：{e}", flush=True)
         finally:
             self._ready.set()
-        if self._load_error:
-            return
 
         while True:
             task = self._queue.get()
             try:
                 kind = task.get("kind", "generate")
-                if kind == "save_cache":
+                if not self.ready and kind in ("save_cache", "warmup_base", "generate"):
+                    # 待命时这些都无从谈起，直接给结果，别让 None 往下走
+                    task["result"] = [] if kind == "save_cache" else "无模型，跳过"
+                elif kind == "save_cache":
                     # MLX 的 stream 绑在本线程，存盘也必须在这里做，
                     # 否则会报 "There is no Stream(gpu, N) in current thread"
                     task["result"] = self.pool.save_all(task["dir"])
@@ -281,8 +294,17 @@ class Engine:
             finally:
                 task["done"].set()
 
+    @property
+    def ready(self) -> bool:
+        """模型是否真的可用（待命模式下为 False）。"""
+        return self.model is not None
+
     def submit(self, body: dict[str, Any]) -> dict[str, Any]:
         """外部入口：把请求丢进队列，等工作线程处理完。"""
+        if not self.ready:
+            raise ModelNotLoaded(
+                f"当前没有加载模型{'：' + str(self._load_error) if self._load_error else ''}。"
+                "请在应用的「模型库」下载，或用「指定目录」加载已有模型。")
         task: dict[str, Any] = {"body": body, "done": threading.Event()}
         self._queue.put(task)
         task["done"].wait()
@@ -669,7 +691,9 @@ class Handler(BaseHTTPRequestHandler):
         assert ENGINE
         path = self.path.split("?")[0]
         if path == "/health":
-            self._json({"status": "ok", "model": ENGINE.model_id})
+            self._json({"status": "ok" if ENGINE.ready else "standby",
+                        "model": ENGINE.model_id if ENGINE.ready else "",
+                        "error": str(ENGINE._load_error) if ENGINE._load_error else ""})
         elif path in ("/v1/models", "/api/v0/models", "/models"):
             self._json({"object": "list", "data": [
                 {"id": MODEL_ALIAS, "object": "model", "type": "llm",
@@ -731,6 +755,16 @@ class Handler(BaseHTTPRequestHandler):
         assert ENGINE
         path = self.path.split("?")[0]
         body = self._body()
+
+        # 待命模式下推理接口一律 503，管理接口（下载、切换模型）照常。
+        # 在分发处统一拦截，四个推理调用点就不必各自判断。
+        if not ENGINE.ready and path in ("/v1/messages", "/chat/completions",
+                                         "/v1/chat/completions"):
+            self._json({"type": "error",
+                        "error": {"type": "model_not_loaded",
+                                  "message": "当前没有加载模型。请在应用的「模型库」"
+                                             "下载一个，或用「指定目录」加载已有模型。"}}, 503)
+            return
 
         if path == "/config":
             changed = ENGINE.cfg.update(body)

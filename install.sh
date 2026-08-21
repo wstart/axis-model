@@ -193,20 +193,29 @@ ok "LaunchAgent 已写入（开机自启、崩溃自愈）"
 # ---------- 6. 启动 ----------
 say "启动"
 
+# 无论有没有模型都要把服务拉起来：下载模型的接口本身就跑在这个服务里，
+# 服务不起，用户就没法在应用里下载第一个模型（先有鸡还是先有蛋）。
+# 服务端已支持待命模式：无模型时管理接口照常，推理接口回 503。
+launchctl load "$PLIST_PATH"
 if [[ "$MODEL_PATH" == *PLACEHOLDER* ]]; then
-    warn "尚未选定模型，服务暂不启动"
+    dim "以待命模式启动（还没有模型）…"
 else
-    launchctl load "$PLIST_PATH"
     dim "加载模型中…"
-    for i in $(seq 1 60); do
-        if curl -s --max-time 3 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
-            ok "推理服务就绪 → http://127.0.0.1:$PORT"
-            break
-        fi
-        sleep 2
-        (( i == 60 )) && warn "启动超时，看日志：tail -f ~/Library/Logs/AxisModel/server.log"
-    done
 fi
+for i in $(seq 1 60); do
+    HEALTH=$(curl -s --max-time 3 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)
+    if [[ -n "$HEALTH" ]]; then
+        if [[ "$HEALTH" == *standby* ]]; then
+            ok "服务已就绪（待命中）→ http://127.0.0.1:$PORT"
+            warn "还没有模型，在菜单栏「模型库」下载一个即可开始用"
+        else
+            ok "推理服务就绪 → http://127.0.0.1:$PORT"
+        fi
+        break
+    fi
+    sleep 2
+    (( i == 60 )) && warn "启动超时，看日志：tail -f ~/Library/Logs/AxisModel/server.log"
+done
 
 open "$REPO_DIR/QwenToggle/QwenToggle.app" 2>/dev/null && ok "菜单栏应用已启动"
 
