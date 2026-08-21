@@ -81,6 +81,35 @@ def _api_get(path_and_query: str, timeout: int = 25) -> Any:
     raise last_err or RuntimeError("所有 API 源均不可达")
 
 
+def parse_repo_ref(text: str) -> tuple[str, str]:
+    """解析成 (仓库ID, 子目录)。
+
+    有些仓库把多个量化版本放在子目录里（8-bit/ 4-bit/ …），整仓下载会
+    多拉几倍体积。支持这些写法只取其一：
+      orcarouter/Qwen3.8-27B-Uncensored-MLX/8-bit
+      https://hf-mirror.com/orcarouter/Qwen3.8-27B-Uncensored-MLX/tree/main/8-bit
+    """
+    t = (text or "").strip().strip('"\'')
+    if not t:
+        return "", ""
+    t = re.sub(r"^https?://", "", t)
+    t = re.sub(r"^(hf-mirror\.com|huggingface\.co|hf\.co)/", "", t)
+    t = re.split(r"[?#]", t)[0].strip("/")
+
+    # 页面链接形态：owner/repo/tree/<分支>/<仓库内路径>
+    m = re.match(r"^([^/]+/[^/]+)/(?:tree|blob|resolve)/[^/]+/(.+)$", t)
+    if m:
+        return m.group(1), m.group(2).strip("/")
+
+    t = re.sub(r"/(tree|blob|resolve|commits?|discussions|settings)(/.*)?$", "", t)
+    parts = [p for p in t.strip("/").split("/") if p]
+    if len(parts) > 2:
+        return f"{parts[0]}/{parts[1]}", "/".join(parts[2:])
+    if len(parts) == 2:
+        return f"{parts[0]}/{parts[1]}", ""
+    return t, ""
+
+
 def parse_repo_id(text: str) -> str:
     """从用户粘贴的内容里提取仓库 ID。
 
@@ -131,22 +160,36 @@ def search(query: str, limit: int = 20, mlx_only: bool = True) -> list[dict[str,
     return out
 
 
-def repo_info(repo_id: str) -> dict[str, Any]:
-    """取仓库体积与文件清单，用于下载前确认大小。"""
+def repo_info(repo_id: str, subdir: str = "") -> dict[str, Any]:
+    """取仓库体积与文件清单，用于下载前确认大小。
+
+    subdir 非空时只统计该子目录：有些仓库把 2/4/6/8-bit 多个量化版本放在
+    各自目录里，整仓体积是实际所需的好几倍，拿整仓数字当分母会让进度条
+    永远走不满。
+    """
     try:
         d = _api_get(f"/api/models/{repo_id}?blobs=true")
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)}
     sib = d.get("siblings", [])
+    names = [str(f.get("rfilename", "")) for f in sib]
+    if subdir:
+        pre = subdir.strip("/") + "/"
+        sib = [f for f in sib if str(f.get("rfilename", "")).startswith(pre)]
+        names = [str(f.get("rfilename", ""))[len(pre):] for f in sib]
     total = sum(f.get("size") or 0 for f in sib)
     return {
-        "id": repo_id,
+        "id": repo_id + (f"/{subdir}" if subdir else ""),
         "size_gb": round(total / 1e9, 2),
         "files": len(sib),
         "downloads": d.get("downloads", 0),
+        # 顶层还有哪些子目录，供界面提示「这个仓库分了多个版本」
+        "subdirs": sorted({n.split("/")[0] for n in
+                           [str(f.get("rfilename", "")) for f in d.get("siblings", [])]
+                           if "/" in n}) if not subdir else [],
         # 有 config.json + safetensors 才是本服务能直接加载的 MLX 模型
-        "mlx_ready": any(f.get("rfilename") == "config.json" for f in sib)
-                     and any(str(f.get("rfilename", "")).endswith(".safetensors") for f in sib),
+        "mlx_ready": "config.json" in names
+                     and any(n.endswith(".safetensors") for n in names),
     }
 
 
@@ -173,7 +216,7 @@ class Downloader:
     def available(self) -> bool:
         return Path(self._script).exists() and shutil.which("aria2c") is not None
 
-    def start(self, repo_id: str, total_gb: float = 0.0) -> dict[str, Any]:
+    def start(self, repo_id: str, total_gb: float = 0.0, subdir: str = "") -> dict[str, Any]:
         with self.lock:
             if self.proc and self.proc.poll() is None:
                 _log(f"拒绝 {repo_id}：已有下载在进行（{self.state.get('repo')}）")
@@ -182,7 +225,10 @@ class Downloader:
                 _log(f"拒绝 {repo_id}：缺少 aria2c")
                 return {"ok": False, "error": "缺少 aria2c（brew install aria2）"}
 
+            # 落盘目录名带上子目录，避免同一仓库的不同量化互相覆盖
             name = repo_id.split("/")[-1]
+            if subdir:
+                name += "-" + subdir.strip("/").replace("/", "-")
             dest = self.dest_root / name
             self.dest_root.mkdir(parents=True, exist_ok=True)
             self._log_path = self.dest_root / f".dl-{name}.log"
@@ -196,6 +242,8 @@ class Downloader:
             cmd = [sys.executable, self._script, repo_id,
                    "-o", str(self.dest_root), "-x", "8", "-j", "5",
                    "--stall", "120", "--max-restarts", "10"]
+            if subdir:
+                cmd += ["--subdir", subdir]
             log = open(self._log_path, "wb")
             self.proc = subprocess.Popen(cmd, cwd=str(self.dest_root), env=env,
                                          stdout=log, stderr=log,
@@ -203,7 +251,7 @@ class Downloader:
             self.state = {"status": "running", "repo": repo_id, "dest": str(dest),
                           "total_gb": total_gb, "started": time.time(),
                           "last_size": 0, "last_change": time.time()}
-            _log(f"启动 {repo_id} → {dest}")
+            _log(f"启动 {repo_id}{'/' + subdir if subdir else ''} → {dest}")
             _log(f"  镜像 {env['HF_ENDPOINT']} · pid {self.proc.pid} · 明细 {self._log_path}")
             _log(f"  代理 {proxies.get('https_proxy') or proxies.get('all_proxy') or '直连'}")
             return {"ok": True, "repo": repo_id, "dest": str(dest)}

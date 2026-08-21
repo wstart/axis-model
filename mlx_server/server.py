@@ -777,8 +777,10 @@ class Handler(BaseHTTPRequestHandler):
             if not DOWNLOADER:
                 self._json({"ok": False, "error": "下载器不可用"}, 400)
                 return
-            # 支持直接粘贴 hf-mirror / huggingface 的完整链接
-            repo = hub.parse_repo_id(body.get("repo") or "")
+            # 支持直接粘贴 hf-mirror / huggingface 的完整链接，
+            # 以及 owner/repo/子目录（仓库把多个量化版本分目录放时只取其一）
+            repo, subdir = hub.parse_repo_ref(body.get("repo") or "")
+            subdir = body.get("subdir") or subdir
             if not repo or "/" not in repo:
                 self._json({"ok": False,
                             "error": "需要 owner/name 形式，或直接粘贴模型页链接"}, 400)
@@ -786,11 +788,11 @@ class Handler(BaseHTTPRequestHandler):
             # 不在这里查 repo_info：那是一次网络往返，大仓库（如 73 个文件、
             # 159 GB）会拖到客户端超时，而 hfgrab 启动后自己就会查元数据。
             # 体积改为后台补，拿不到也不影响下载，只是进度条少个分母。
-            r = DOWNLOADER.start(repo, 0.0)
+            r = DOWNLOADER.start(repo, 0.0, subdir=subdir)
             if r.get("ok"):
-                def _fill_size(rp: str = repo):
+                def _fill_size(rp: str = repo, sd: str = subdir):
                     try:
-                        gb = hub.repo_info(rp).get("size_gb", 0.0)
+                        gb = hub.repo_info(rp, subdir=sd).get("size_gb", 0.0)
                         if gb and DOWNLOADER.state.get("repo") == rp:
                             DOWNLOADER.state["total_gb"] = gb
                             print(f"[下载] 体积已确认 {rp}: {gb} GB", flush=True)
@@ -802,12 +804,13 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/hub/resolve":
-            repo = hub.parse_repo_id(body.get("repo") or "")
+            repo, subdir = hub.parse_repo_ref(body.get("repo") or "")
+            subdir = body.get("subdir") or subdir
             if not repo or "/" not in repo:
                 self._json({"ok": False, "error": "无法识别，请粘贴模型页链接或 owner/name"}, 400)
                 return
-            info = hub.repo_info(repo)
-            info["repo"] = repo
+            info = hub.repo_info(repo, subdir=subdir)
+            info["repo"] = repo + (f"/{subdir}" if subdir else "")
             info["ok"] = "error" not in info
             self._json(info)
             return

@@ -112,11 +112,15 @@ if (( ${#FOUND[@]} > 0 )); then
     MODEL_PATH="${FOUND[0]}"
     ok "默认使用：$(basename "$MODEL_PATH")（可在菜单栏切换）"
 else
+    # 该仓库把 2/4/6/8-bit 放在各自子目录里（整仓 94.7 GB），只取需要的那份
+    REPO="orcarouter/Qwen3.8-27B-Uncensored-MLX"
     if (( MEM_GB >= 64 )); then
-        SUGGEST="mlx-community/Qwen3.6-35B-A3B-8bit"; SIZE="37 GB"
+        SUBDIR="8-bit"; SIZE="29.5 GB"
     else
-        SUGGEST="mlx-community/Qwen3.6-35B-A3B-4bit"; SIZE="20 GB"
+        SUBDIR="4-bit"; SIZE="16.1 GB"
     fi
+    SUGGEST="$REPO/$SUBDIR"
+    LOCAL_NAME="$(basename "$REPO")-$SUBDIR"
     warn "未发现本地模型"
     echo
     printf "  按内存推荐：${BOLD}%s${NC}（%s）\n" "$SUGGEST" "$SIZE"
@@ -124,10 +128,12 @@ else
     read -r ans </dev/tty || ans="n"
     if [[ ! "$ans" =~ ^[Nn] ]]; then
         dim "下载中，走 hf-mirror 镜像…"
-        HF_ENDPOINT=https://hf-mirror.com bash "$MODEL_ROOT/hfd.sh" "$SUGGEST" \
-            --local-dir "$MODEL_ROOT/$(basename "$SUGGEST")" --tool aria2c -x 8 -j 5 \
+        # 用内置的 hfgrab 而非 hfd.sh：后者不支持只下子目录，
+        # 整仓拉下来是实际所需的三倍多；hfgrab 还有卡死检测和断点续传。
+        HF_ENDPOINT=https://hf-mirror.com "$PY" "$REPO_DIR/mlx_server/hfgrab.py" \
+            "$REPO" --subdir "$SUBDIR" -o "$MODEL_ROOT" -x 8 -j 5 \
             || die "下载失败，可稍后在应用的「模型库」里重试"
-        MODEL_PATH="$MODEL_ROOT/$(basename "$SUGGEST")"
+        MODEL_PATH="$MODEL_ROOT/$LOCAL_NAME"
         ok "模型已就位"
     else
         dim "跳过。启动后可在菜单栏「模型库」搜索下载"
