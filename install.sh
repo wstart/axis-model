@@ -132,33 +132,17 @@ if (( ${#FOUND[@]} > 0 )); then
     fi
     ok "默认使用：$(basename "$MODEL_PATH")（可在菜单栏切换）"
 else
-    # 该仓库把 2/4/6/8-bit 放在各自子目录里（整仓 94.7 GB），只取需要的那份
-    REPO="orcarouter/Qwen3.8-27B-Uncensored-MLX"
+    # 不在安装时下载：几十 GB 的下载不该卡在安装流程里，选哪个模型也该由
+    # 用户自己定。服务以待命模式启动，装好后在应用「模型库」里粘贴链接下载，
+    # 或用「从目录加载」指向已有的模型。
     if (( MEM_GB >= 64 )); then
-        SUBDIR="8-bit"; SIZE="29.5 GB"
+        SUGGEST="mlx-community/Qwen3.6-35B-A3B-8bit（约 37 GB，MoE 最快）"
     else
-        SUBDIR="4-bit"; SIZE="16.1 GB"
+        SUGGEST="mlx-community/Qwen3.6-35B-A3B-4bit（约 20 GB）"
     fi
-    SUGGEST="$REPO/$SUBDIR"
-    LOCAL_NAME="$(basename "$REPO")-$SUBDIR"
-    warn "未发现本地模型"
-    echo
-    printf "  按内存推荐：${BOLD}%s${NC}（%s）\n" "$SUGGEST" "$SIZE"
-    printf "  现在下载？[Y/n] "
-    read -r ans </dev/tty || ans="n"
-    if [[ ! "$ans" =~ ^[Nn] ]]; then
-        dim "下载中，走 hf-mirror 镜像…"
-        # 用内置的 hfgrab 而非 hfd.sh：后者不支持只下子目录，
-        # 整仓拉下来是实际所需的三倍多；hfgrab 还有卡死检测和断点续传。
-        HF_ENDPOINT=https://hf-mirror.com "$PY" "$REPO_DIR/mlx_server/hfgrab.py" \
-            "$REPO" --subdir "$SUBDIR" -o "$MODEL_ROOT" -x 8 -j 5 \
-            || die "下载失败，可稍后在应用的「模型库」里重试"
-        MODEL_PATH="$MODEL_ROOT/$LOCAL_NAME"
-        ok "模型已就位"
-    else
-        dim "跳过。启动后可在菜单栏「模型库」搜索下载"
-        MODEL_PATH="$MODEL_ROOT/PLACEHOLDER"
-    fi
+    warn "未发现本地模型，将以待命模式启动"
+    dim "装好后在菜单栏「模型库」里下载，按你的内存推荐：$SUGGEST"
+    MODEL_PATH="$MODEL_ROOT/PLACEHOLDER"
 fi
 
 # ---------- 4. 编译并安装应用 ----------
@@ -273,6 +257,7 @@ $(printf "${GREEN}${BOLD}安装完成${NC}")
   $(printf "${DIM}日志：tail -f ~/Library/Logs/AxisModel/server.log${NC}")
   $(printf "${DIM}卸载：./uninstall.sh${NC}")
 
+  没有模型时服务处于待命（图标黄色），先去「模型库」下载一个或「从目录加载」。
   首次请求需要建立缓存（约 3 分钟），之后每次 1-3 秒。
 
 DONE

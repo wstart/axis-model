@@ -65,9 +65,11 @@ git clone https://github.com/wstart/axis-model && cd axis-model
 ```
 
 脚本会检查环境、装依赖（mlx-lm / aria2）、编译菜单栏应用并装进
-`/Applications`、配置开机自启的推理服务并启动。没有本地模型时会按内存
-大小推荐一个并询问是否下载（64GB+ 推荐 8bit 约 37GB，否则 4bit 约 20GB），
-走 hf-mirror 镜像。已有服务在跑的话沿用它正在用的模型和解释器。
+`/Applications`、配置开机自启的推理服务并启动。**安装过程不下载模型**：
+没有本地模型时服务以待命模式启动（菜单栏图标黄色），装好后点开
+「模型库」粘贴 hf-mirror 链接下载，或用「从目录加载」指向已有模型
+（64GB+ 推荐 8bit 约 37GB，否则 4bit 约 20GB）。已有服务在跑的话沿用它
+正在用的模型和解释器。
 
 要求：macOS 14+、Apple Silicon、Python 3.10+、Swift 5.9+（Xcode 命令行工具）。
 
