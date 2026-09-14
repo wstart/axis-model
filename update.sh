@@ -13,6 +13,10 @@ if [[ "${AXIS_UPDATE_COPY:-}" != "1" ]]; then
     AXIS_UPDATE_COPY=1 exec bash "$TMP" "$REPO_DIR" "$@"
 fi
 REPO_DIR="$1"; shift
+# --force：仓库已是最新也照样重编译、重启。应用首次引导更新时（旧版本里还没有
+# 本脚本）会先自己 git pull，再以 --force 调用刚拉下来的脚本完成剩余步骤。
+FORCE=0
+[[ "${1:-}" == "--force" ]] && FORCE=1
 
 APP_NAME="Axis Model"
 APP_DEST="${AXIS_APP_DEST:-/Applications}"
@@ -47,17 +51,20 @@ BEFORE="$(git rev-parse --short HEAD)"
 BEHIND="$(git rev-list --count HEAD..origin/main)"
 if (( BEHIND == 0 )); then
     ok "已是最新（$BEFORE）"
-    exit 0
-fi
-dim "落后 $BEHIND 个提交："
-git log --oneline HEAD..origin/main | head -8 | sed 's/^/    /'
+    (( FORCE )) || exit 0
+    dim "--force：继续重编译与重启"
+    AFTER="$BEFORE"
+else
+    dim "落后 $BEHIND 个提交："
+    git log --oneline HEAD..origin/main | head -8 | sed 's/^/    /'
 
-if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
-    die "仓库有未提交的本地改动，先处理掉再更新（git stash 或 git checkout .）"
+    if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
+        die "仓库有未提交的本地改动，先处理掉再更新（git stash 或 git checkout .）"
+    fi
+    git pull -q --ff-only origin main || die "git pull 失败：本地分支与 origin/main 分叉了"
+    AFTER="$(git rev-parse --short HEAD)"
+    ok "已更新 $BEFORE → $AFTER"
 fi
-git pull -q --ff-only origin main || die "git pull 失败：本地分支与 origin/main 分叉了"
-AFTER="$(git rev-parse --short HEAD)"
-ok "已更新 $BEFORE → $AFTER"
 
 # ---------- 2. 重编译应用 ----------
 say "重编译菜单栏应用"

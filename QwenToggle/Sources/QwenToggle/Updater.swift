@@ -146,19 +146,46 @@ final class Updater: ObservableObject {
     func update() {
         guard available, !updating else { return }
         updating = true
-        let script = Self.repoDir + "/update.sh"
-        guard FileManager.default.isExecutableFile(atPath: script) else {
-            updating = false
-            error = "仓库里没有 update.sh（可能需要先手工 git pull 一次）"
-            log.log(.error, error!)
+        error = nil
+        let repo = Self.repoDir
+        let script = repo + "/update.sh"
+        if FileManager.default.isExecutableFile(atPath: script) {
+            launch(script, args: [])
             return
         }
+        // 引导：装本功能之前的版本里还没有 update.sh。先自己拉一次，
+        // 再以 --force 跑刚拉下来的脚本完成重编译与重启（此时仓库已是最新，
+        // 不加 --force 它会直接退出）。
+        log.log(.info, "首次更新：先拉取仓库获取 update.sh…")
+        Task.detached(priority: .userInitiated) {
+            let r = Self.git(["pull", "-q", "--ff-only", "origin", "main"], repo: repo)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                guard r.code == 0 else {
+                    self.updating = false
+                    self.error = "git pull 失败：" + Self.firstLine(r.output)
+                    self.log.log(.error, self.error!)
+                    return
+                }
+                guard FileManager.default.isExecutableFile(atPath: script) else {
+                    self.updating = false
+                    self.error = "拉取后仍没有 update.sh，请手工在仓库目录运行 ./install.sh"
+                    self.log.log(.error, self.error!)
+                    return
+                }
+                self.launch(script, args: ["--force"])
+            }
+        }
+    }
+
+    private func launch(_ script: String, args: [String]) {
         let logPath = NSHomeDirectory() + "/Library/Logs/AxisModel/update.log"
         log.log(.info, "开始更新，服务与本应用会重启", detail: "日志: \(logPath)")
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "nohup /bin/bash \"$0\" >>\"$1\" 2>&1 &", script, logPath]
+        p.arguments = ["-c", "nohup /bin/bash \"$0\" \"$2\" >>\"$1\" 2>&1 &",
+                       script, logPath, args.first ?? ""]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         p.environment = env
