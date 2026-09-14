@@ -130,43 +130,58 @@ def to_completion(result: dict[str, Any], model: str) -> dict[str, Any]:
     }
 
 
-def stream_chunks(result: dict[str, Any], model: str) -> list[dict[str, Any]]:
-    """内部结果 → OpenAI SSE 分片序列（不含结尾的 [DONE]）。"""
-    cid = "chatcmpl-" + uuid.uuid4().hex[:24]
-    created = int(time.time())
+class StreamChunker:
+    """内部结果 → OpenAI SSE 分片。
 
-    def base(delta: dict[str, Any], finish: Any = None) -> dict[str, Any]:
-        return {"id": cid, "object": "chat.completion.chunk", "created": created,
-                "model": model,
+    正文由推理线程边生成边通过 delta() 下发，结束后 tail() 补工具调用、
+    finish_reason 与 usage。之前是等全部生成完再切片一次性推出，客户端看到的
+    是"憋几十秒然后一口气吐完"，不是流式。
+    """
+
+    def __init__(self, model: str):
+        self.model = model
+        self.cid = "chatcmpl-" + uuid.uuid4().hex[:24]
+        self.created = int(time.time())
+
+    def _base(self, delta: dict[str, Any], finish: Any = None) -> dict[str, Any]:
+        return {"id": self.cid, "object": "chat.completion.chunk", "created": self.created,
+                "model": self.model,
                 "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
 
-    out: list[dict[str, Any]] = [base({"role": "assistant", "content": ""})]
+    def head(self) -> dict[str, Any]:
+        return self._base({"role": "assistant", "content": ""})
 
-    text = "".join(b.get("text", "") for b in result.get("content", [])
-                   if b.get("type") == "text")
-    step = 24
-    for i in range(0, len(text), step):
-        out.append(base({"content": text[i:i + step]}))
+    def delta(self, text: str) -> dict[str, Any]:
+        return self._base({"content": text})
 
-    tool_calls = [b for b in result.get("content", []) if b.get("type") == "tool_use"]
-    for idx, b in enumerate(tool_calls):
-        out.append(base({"tool_calls": [{
-            "index": idx, "id": b.get("id"), "type": "function",
-            "function": {"name": b.get("name"),
-                         "arguments": json.dumps(b.get("input") or {}, ensure_ascii=False)},
-        }]}))
+    def tail(self, result: dict[str, Any], text_sent: bool) -> list[dict[str, Any]]:
+        """text_sent 为真表示正文已经流过了，这里不再重复下发。"""
+        out: list[dict[str, Any]] = []
+        if not text_sent:
+            text = "".join(b.get("text", "") for b in result.get("content", [])
+                           if b.get("type") == "text")
+            if text:
+                out.append(self.delta(text))
 
-    out.append(base({}, "tool_calls" if tool_calls
-                    else ("length" if result.get("stop_reason") == "max_tokens" else "stop")))
+        tool_calls = [b for b in result.get("content", []) if b.get("type") == "tool_use"]
+        for idx, b in enumerate(tool_calls):
+            out.append(self._base({"tool_calls": [{
+                "index": idx, "id": b.get("id"), "type": "function",
+                "function": {"name": b.get("name"),
+                             "arguments": json.dumps(b.get("input") or {}, ensure_ascii=False)},
+            }]}))
 
-    u = result.get("usage", {})
-    final = base({})
-    final["choices"] = []
-    final["usage"] = {
-        "prompt_tokens": u.get("input_tokens", 0),
-        "completion_tokens": u.get("output_tokens", 0),
-        "total_tokens": u.get("input_tokens", 0) + u.get("output_tokens", 0),
-        "prompt_cache_hit_tokens": u.get("cache_read_input_tokens", 0),
-    }
-    out.append(final)
-    return out
+        out.append(self._base({}, "tool_calls" if tool_calls
+                              else ("length" if result.get("stop_reason") == "max_tokens" else "stop")))
+
+        u = result.get("usage", {})
+        final = self._base({})
+        final["choices"] = []
+        final["usage"] = {
+            "prompt_tokens": u.get("input_tokens", 0),
+            "completion_tokens": u.get("output_tokens", 0),
+            "total_tokens": u.get("input_tokens", 0) + u.get("output_tokens", 0),
+            "prompt_cache_hit_tokens": u.get("cache_read_input_tokens", 0),
+        }
+        out.append(final)
+        return out

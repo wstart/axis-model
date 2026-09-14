@@ -932,30 +932,55 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"%X\r\n%s\r\n" % (len(chunk), chunk))
             self.wfile.flush()
 
-        # 生成期间发注释行保活，避免长时间 prefill 被客户端判定超时
+        def sse_json(obj: dict[str, Any]):
+            sse_raw("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n")
+
+        # 与 /v1/messages 同一套机制：推理线程通过 _emit 把 StreamSplitter 判定
+        # 安全的正文增量丢进队列，这里边取边发；prefill 期间没有增量，空闲时发
+        # 注释行保活，避免首次建缓存那几分钟被客户端判定超时。
+        chunker = openai_compat.StreamChunker(model)
         holder: dict[str, Any] = {}
+        deltas: "queue.Queue[str | None]" = queue.Queue()
+        internal["_emit"] = deltas.put
 
         def _run():
             try:
                 holder["r"] = ENGINE.submit(internal)
             except Exception as e:      # noqa: BLE001
                 holder["e"] = e
+            finally:
+                deltas.put(None)        # 兜底：异常时也要放行下面的循环
 
         th = threading.Thread(target=_run, daemon=True)
         th.start()
-        while th.is_alive():
-            th.join(timeout=5.0)
-            if th.is_alive():
+
+        text_sent = False
+        streamed = 0
+        try:
+            sse_json(chunker.head())
+            while True:
                 try:
+                    d = deltas.get(timeout=5.0)
+                except queue.Empty:
+                    if not th.is_alive():
+                        break
                     sse_raw(": keep-alive\n\n")
-                except (BrokenPipeError, OSError):
-                    print("[流式] 客户端已断开", flush=True)
-                    return
+                    continue
+                if d is None:
+                    break
+                sse_json(chunker.delta(d))
+                text_sent = True
+                streamed += len(d)
+        except (BrokenPipeError, OSError):
+            print(f"[流式] 客户端已断开（已发 {streamed} 字）", flush=True)
+            return
+
+        th.join()
         if holder.get("e"):
             raise holder["e"]
 
-        for c in openai_compat.stream_chunks(holder["r"], model):
-            sse_raw("data: " + json.dumps(c, ensure_ascii=False) + "\n\n")
+        for c in chunker.tail(holder["r"], text_sent):
+            sse_json(c)
         sse_raw("data: [DONE]\n\n")
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()

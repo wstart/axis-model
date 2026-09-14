@@ -142,7 +142,7 @@ convert(hf_path="path/to/bf16", mlx_path="path/to/8bit", quantize=True, q_bits=8
 
 ```
 POST /v1/messages          Anthropic 协议（支持 stream）
-POST /chat/completions     OpenAI/DeepSeek 协议（dsh 用）
+POST /chat/completions     OpenAI/DeepSeek 协议（dsh 用，支持 stream）
 GET  /stats                TPM/RPM、缓存命中率、内存
 GET  /contexts             最近请求；/contexts/<id> 取完整上下文
 GET|POST /config           采样参数
