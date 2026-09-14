@@ -11,7 +11,7 @@ Claude Code ──/v1/messages──┐
                             ├──> MLX 推理服务 ──> 本地模型
 dsh ────/chat/completions───┘         ▲
                                       │
-                            QwenToggle.app（菜单栏）
+                        Axis Model.app（菜单栏）
 ```
 
 ## 实测数据
@@ -48,8 +48,11 @@ prefill 到稳定前缀处拍快照，生成结束后恢复，让缓存始终停
 - 采样参数运行时可调，思考模式可开关
 - 完整请求上下文留存，可查看客户端实际发了什么、模型实际收到什么
 
-**菜单栏应用**（`QwenToggle/`）
+**菜单栏应用**（`QwenToggle/`，打包为 `Axis Model.app`）
 - 服务启停、模型一键切换（不重启服务）；也可指定任意目录加载，模型不必放在扫描目录内
+- 图标按状态变色：绿=运行中、橙=启动/停止中、黄=待命（服务在但没模型）、灰=已停止；
+  服务就绪、停止、意外中断时发系统通知，不用盯着菜单栏
+- 装进 `/Applications`，首次启动自动加入登录项（面板里可关）
 - TPM/RPM、缓存命中率、槽位占用、内存实时显示
 - 粘贴 hf-mirror 模型链接即可下载（aria2c 多线程，支持断点续传）
 - 请求上下文查看器、运行日志
@@ -61,9 +64,10 @@ git clone https://github.com/wstart/axis-model && cd axis-model
 ./install.sh
 ```
 
-脚本会检查环境、装依赖（mlx-lm / aria2）、编译菜单栏应用、配置开机自启的
-推理服务并启动。没有本地模型时会按内存大小推荐一个并询问是否下载
-（64GB+ 推荐 8bit 约 37GB，否则 4bit 约 20GB），走 hf-mirror 镜像。
+脚本会检查环境、装依赖（mlx-lm / aria2）、编译菜单栏应用并装进
+`/Applications`、配置开机自启的推理服务并启动。没有本地模型时会按内存
+大小推荐一个并询问是否下载（64GB+ 推荐 8bit 约 37GB，否则 4bit 约 20GB），
+走 hf-mirror 镜像。已有服务在跑的话沿用它正在用的模型和解释器。
 
 要求：macOS 14+、Apple Silicon、Python 3.10+、Swift 5.9+（Xcode 命令行工具）。
 
@@ -74,12 +78,16 @@ git clone https://github.com/wstart/axis-model && cd axis-model
 ./uninstall.sh --purge    # 连模型一起删
 ```
 
+卸载会停服务、删 LaunchAgent、移除 `/Applications/Axis Model.app` 及其登录项。
+
 <details>
 <summary>手动部署（不用脚本）</summary>
 
 ```bash
 pip install mlx-lm && brew install aria2
-cd QwenToggle && ./build.sh && open QwenToggle.app && cd ..
+cd QwenToggle && ./build.sh /Applications && open "/Applications/Axis Model.app" && cd ..
+# 应用要知道服务代码在哪（无 launchd 时的兜底启动）：
+defaults write local.axismodel serverDir -string "$PWD/mlx_server"
 
 cd mlx_server
 python3 server.py --model /path/to/mlx-model --port 1234 \
@@ -151,6 +159,13 @@ POST /cache/save           前缀缓存存盘
   （这正是槽位设 16 的原因）
 - 不做站内搜索：hf-mirror 对 `/api/*` 只回 308 重定向、并不真正承载查询。
   改为在镜像站上自行搜索，把链接粘贴进「模型库」窗口即可下载
+
+## 下载器
+
+`mlx_server/hfgrab.py` 与 [wstart/hfgrab](https://github.com/wstart/hfgrab)
+逐字节相同，请勿在本仓库单独改动，要改去上游改完再同步过来。服务端的
+`hub.py` 只做封装：仓库标识解析、体积查询、落盘量统计都直接 `import hfgrab`
+复用，下载本身以子进程跑 hfgrab（便于随时终止，卡死自愈也由它负责）。
 
 ## 许可
 

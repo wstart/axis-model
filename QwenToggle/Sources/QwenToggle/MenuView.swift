@@ -21,10 +21,35 @@ struct MenuView: View {
             Divider().padding(.vertical, 10)
             lmStudioSection
             Divider().padding(.vertical, 10)
+            loginItemRow
+            Divider().padding(.vertical, 10)
             footer
         }
         .padding(14)
         .frame(width: 330)
+        .onAppear { loginItemOn = LoginItem.enabled }
+    }
+
+    // MARK: 登录项
+
+    @State private var loginItemOn = false
+
+    /// 推理服务由 launchd 开机自启，但菜单栏应用不是——没有它就看不到状态、
+    /// 停不了服务。首次启动已自动注册，这里给个开关让用户能关掉。
+    private var loginItemRow: some View {
+        HStack {
+            Text("登录时启动菜单栏应用")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Toggle("", isOn: $loginItemOn)
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .labelsHidden()
+                .onChange(of: loginItemOn) { _, on in
+                    if !LoginItem.set(on) { loginItemOn = LoginItem.enabled }
+                }
+        }
     }
 
     // MARK: 标题

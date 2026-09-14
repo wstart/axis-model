@@ -11,7 +11,7 @@ struct ServerPanel: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
                 Circle()
-                    .fill(s.running ? Color.green : (s.starting ? Color.orange : Color.secondary.opacity(0.4)))
+                    .fill(dotColor)
                     .frame(width: 7, height: 7)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("MLX 推理服务")
@@ -22,11 +22,12 @@ struct ServerPanel: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                if s.starting {
+                if s.starting || s.stopping {
                     ProgressView().controlSize(.small)
                 } else {
-                    Button(s.running ? "停止" : "启动") {
-                        s.running ? s.stop() : s.start()
+                    // 待命态服务进程在跑，按钮应当是「停止」而不是「启动」
+                    Button(s.running || s.standby ? "停止" : "启动") {
+                        s.running || s.standby ? s.stop() : s.start()
                     }
                     .controlSize(.small)
                 }
@@ -34,6 +35,20 @@ struct ServerPanel: View {
 
             if s.showDownload {
                 DownloadBanner(s: s, compact: true)
+            }
+
+            if s.standby {
+                // 待命：服务活着但没模型。把原因摆出来，并给出选模型的入口
+                VStack(alignment: .leading, spacing: 6) {
+                    if !s.loadError.isEmpty {
+                        Text(s.loadError)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.orange)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    modelPicker
+                }
             }
 
             if s.running {
@@ -50,12 +65,31 @@ struct ServerPanel: View {
         }
     }
 
+    private var dotColor: Color {
+        switch s.state {
+        case .running:    return .green
+        case .transition: return .orange
+        case .standby:    return .yellow
+        case .stopped:    return .secondary.opacity(0.4)
+        }
+    }
+
     private var subtitle: String {
-        if s.starting { return "加载模型中…" }
-        guard s.running else { return "未运行" }
-        var parts = [Target.displayName]
+        if s.stopping { return "停止中，正在把缓存写盘…" }
+        if s.starting { return "启动中，加载模型…" }
+        if s.standby { return "待命 · 未加载模型" }
+        guard s.running else { return "已停止" }
+        var parts = ["运行中"]
+        if s.stats.uptime > 0 { parts.append("已运行 " + Self.uptimeText(s.stats.uptime)) }
         if !s.config.enableThinking { parts.append("思考已关") }
         return parts.joined(separator: " · ")
+    }
+
+    static func uptimeText(_ secs: Double) -> String {
+        let m = Int(secs) / 60
+        if m < 60 { return "\(m) 分钟" }
+        if m < 60 * 24 { return String(format: "%.1f 小时", Double(m) / 60) }
+        return String(format: "%.1f 天", Double(m) / 1440)
     }
 
     // 模型选择：手工切换，切换会清空缓存
@@ -109,7 +143,7 @@ struct ServerPanel: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
-        panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory() + "/Desktop")
+        panel.directoryURL = URL(fileURLWithPath: Target.modelRoot)
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
         s.loadFromPath(url.path) { msg in

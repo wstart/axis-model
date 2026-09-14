@@ -6,10 +6,13 @@
 搜索：镜像目前对 /api/* 只回 308 重定向到官方（实测 location 指向
 huggingface.co），所以跟随重定向后终点仍是官方。仍然先请求镜像——
 将来镜像若开始承载 API，无需改代码即可受益；镜像不可达时再回退直连。
+
+这一层只做「服务端封装」：API 请求、仓库标识解析、体积统计都直接复用
+同目录的 hfgrab（与 github.com/wstart/hfgrab 保持逐字节一致，便于同步），
+下载本身以子进程方式跑 hfgrab，方便随时终止。
 """
 
 from __future__ import annotations
-import json
 import os
 import re
 import shutil
@@ -18,11 +21,13 @@ import subprocess
 import threading
 import time
 import urllib.parse
-import urllib.request
 from pathlib import Path
 from typing import Any
 
-HF_MIRROR = "https://hf-mirror.com"
+import hfgrab
+
+HF_MIRROR = hfgrab.MIRROR
+parse_repo_id = hfgrab.parse_repo_id
 
 
 def system_proxy() -> dict[str, str]:
@@ -59,26 +64,6 @@ def system_proxy() -> dict[str, str]:
 def _log(msg: str) -> None:
     """下载流程此前全程静默，出问题时服务端日志里一行线索都没有。"""
     print(f"[下载] {msg}", flush=True)
-HF_OFFICIAL = "https://huggingface.co"
-# 依次尝试：镜像优先，不可达时回退官方
-API_HOSTS = [HF_MIRROR, HF_OFFICIAL]
-
-
-def _api_get(path_and_query: str, timeout: int = 25) -> Any:
-    """按 API_HOSTS 顺序取 JSON，跟随重定向，失败换下一个。"""
-    last_err: Exception | None = None
-    for host in API_HOSTS:
-        try:
-            req = urllib.request.Request(
-                host + path_and_query,
-                headers={"User-Agent": "axis-model/1.0", "Accept": "application/json"})
-            # urlopen 默认跟随重定向，镜像的 308 会自动转到官方
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return json.loads(r.read())
-        except Exception as e:  # noqa: BLE001
-            last_err = e
-            continue
-    raise last_err or RuntimeError("所有 API 源均不可达")
 
 
 def parse_repo_ref(text: str) -> tuple[str, str]:
@@ -110,32 +95,6 @@ def parse_repo_ref(text: str) -> tuple[str, str]:
     return t, ""
 
 
-def parse_repo_id(text: str) -> str:
-    """从用户粘贴的内容里提取仓库 ID。
-
-    支持这些形态（都是从 hf-mirror / huggingface 页面复制时的常见样子）：
-      mlx-community/Qwen3.6-35B-A3B-8bit
-      https://hf-mirror.com/mlx-community/Qwen3.6-35B-A3B-8bit
-      https://huggingface.co/mlx-community/Qwen3.6-35B-A3B-8bit/tree/main
-      hf-mirror.com/mlx-community/Qwen3.6-35B-A3B-8bit
-    """
-    t = (text or "").strip().strip('"\'')
-    if not t:
-        return ""
-    # 去掉协议与域名
-    t = re.sub(r"^https?://", "", t)
-    t = re.sub(r"^(hf-mirror\.com|huggingface\.co|hf\.co)/", "", t)
-    # 去掉页面路径后缀（/tree/main、/blob/...、?查询、#锚点）
-    t = re.split(r"[?#]", t)[0]
-    t = re.sub(r"/(tree|blob|resolve|commits?|discussions|settings)(/.*)?$", "", t)
-    t = t.strip("/")
-    # 只保留 owner/name 两段
-    parts = [p for p in t.split("/") if p]
-    if len(parts) >= 2:
-        return f"{parts[0]}/{parts[1]}"
-    return t
-
-
 # ---------------- 搜索 ----------------
 
 def search(query: str, limit: int = 20, mlx_only: bool = True) -> list[dict[str, Any]]:
@@ -144,7 +103,7 @@ def search(query: str, limit: int = 20, mlx_only: bool = True) -> list[dict[str,
     if mlx_only:
         params["author"] = "mlx-community"
     try:
-        data = _api_get("/api/models?" + urllib.parse.urlencode(params))
+        data = hfgrab.api_get("/api/models?" + urllib.parse.urlencode(params))
     except Exception as e:  # noqa: BLE001
         return [{"error": str(e)}]
 
@@ -168,25 +127,25 @@ def repo_info(repo_id: str, subdir: str = "") -> dict[str, Any]:
     永远走不满。
     """
     try:
-        d = _api_get(f"/api/models/{repo_id}?blobs=true")
+        info = hfgrab.repo_info(repo_id)
     except Exception as e:  # noqa: BLE001
         return {"error": str(e)}
-    sib = d.get("siblings", [])
-    names = [str(f.get("rfilename", "")) for f in sib]
+    all_names = [f["path"] for f in info["files"]]
+    files = info["files"]
+    names = all_names
     if subdir:
         pre = subdir.strip("/") + "/"
-        sib = [f for f in sib if str(f.get("rfilename", "")).startswith(pre)]
-        names = [str(f.get("rfilename", ""))[len(pre):] for f in sib]
-    total = sum(f.get("size") or 0 for f in sib)
+        files = [f for f in files if f["path"].startswith(pre)]
+        names = [f["path"][len(pre):] for f in files]
+    total = sum(f["size"] for f in files)
     return {
         "id": repo_id + (f"/{subdir}" if subdir else ""),
         "size_gb": round(total / 1e9, 2),
-        "files": len(sib),
-        "downloads": d.get("downloads", 0),
+        "files": len(files),
+        "downloads": info["downloads"],
         # 顶层还有哪些子目录，供界面提示「这个仓库分了多个版本」
-        "subdirs": sorted({n.split("/")[0] for n in
-                           [str(f.get("rfilename", "")) for f in d.get("siblings", [])]
-                           if "/" in n}) if not subdir else [],
+        "subdirs": sorted({n.split("/")[0] for n in all_names if "/" in n})
+                   if not subdir else [],
         # 有 config.json + safetensors 才是本服务能直接加载的 MLX 模型
         "mlx_ready": "config.json" in names
                      and any(n.endswith(".safetensors") for n in names),
@@ -204,8 +163,7 @@ class Downloader:
     hfgrab 按目录体积增长判断存活，停滞超阈值自动重启续传。
     """
 
-    def __init__(self, hfd_path: str, dest_root: str):
-        # hfd_path 保留只为兼容旧调用，实际不再使用
+    def __init__(self, dest_root: str):
         self.dest_root = Path(dest_root).expanduser()
         self.lock = threading.Lock()
         self.proc: subprocess.Popen | None = None
@@ -257,9 +215,14 @@ class Downloader:
             return {"ok": True, "repo": repo_id, "dest": str(dest)}
 
     def _dir_gb(self, p: str) -> float:
+        """已落盘体积（十进制 GB，与 HF API 的 total_gb 同单位）。
+
+        复用 hfgrab.dir_size：它数实占块而非表观大小。多连接下载会把文件
+        写成稀疏文件，表观大小一开始就跳到满值，用 du/st_size 都会把健康的
+        下载误判成「无进展」。
+        """
         try:
-            out = subprocess.run(["du", "-sm", p], capture_output=True, text=True, timeout=20)
-            return round(int(out.stdout.split()[0]) / 1024, 2)
+            return round(hfgrab.dir_size(Path(p)) / 1e9, 2)
         except Exception:
             return 0.0
 
@@ -279,30 +242,29 @@ class Downloader:
 
             alive = self.proc is not None and self.proc.poll() is None
             if not alive:
-                # du 给的是 GiB，HF API 的 total_gb 是十进制 GB，必须换算再比
-                total_gib = (st.get("total_gb") or 0) * 1e9 / (1024 ** 3)
-                self.state["status"] = ("done" if total_gib and size >= total_gib * 0.97
+                total = st.get("total_gb") or 0
+                self.state["status"] = ("done" if total and size >= total * 0.97
                                         else "stopped")
                 # 轮询每 2 秒一次，只在跃迁那一下打日志
                 rc = self.proc.returncode if self.proc else "?"
                 took = int(time.time() - st.get("started", time.time()))
                 if self.state["status"] == "done":
-                    _log(f"完成 {st.get('repo')} · {size} GiB · 耗时 {took}s")
+                    _log(f"完成 {st.get('repo')} · {size} GB · 耗时 {took}s")
                 else:
-                    _log(f"中断 {st.get('repo')} · 已下 {size} GiB"
-                         f"（预期 {total_gib:.2f} GiB）· 退出码 {rc} · 耗时 {took}s")
+                    _log(f"中断 {st.get('repo')} · 已下 {size} GB"
+                         f"（预期 {total:.2f} GB）· 退出码 {rc} · 耗时 {took}s")
                     _log(f"  末尾日志: {self.tail_log(3).strip()[:300]}")
                 st = dict(self.state)
                 st["size_gb"] = size
                 return st
 
             elapsed = max(1.0, now - st["started"])
-            total_gib = (st["total_gb"] * 1e9) / (1024 ** 3) if st.get("total_gb") else 0
+            total = st.get("total_gb") or 0
             st.update({
                 "size_gb": size,
-                # du 的 GiB 含块对齐开销，除以 HF 的十进制 GB 会略微超过 100，夹住
-                "percent": min(100.0, round(size / total_gib * 100, 1)) if total_gib else None,
-                "speed_mbps": round(size * 1024 / elapsed, 1),
+                # 实占块含块对齐开销，可能略超 100，夹住
+                "percent": min(100.0, round(size / total * 100, 1)) if total else None,
+                "speed_mbps": round(size * 1000 / elapsed, 1),
                 "elapsed_s": round(elapsed),
                 "stalled_s": round(stalled),
                 # hfgrab 自己会重启续传，这里只在长时间无果时提示

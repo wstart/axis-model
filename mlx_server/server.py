@@ -1116,9 +1116,7 @@ def main():
     ctx_dir = Path(args.context_dir).expanduser() if args.context_dir else None
     cache_dir = Path(args.cache_dir).expanduser() if args.cache_dir else None
     global DOWNLOADER
-    DOWNLOADER = hub.Downloader(
-        hfd_path=str(Path(MODEL_ROOTS[0]).expanduser() / "hfd.sh"),
-        dest_root=MODEL_ROOTS[0])
+    DOWNLOADER = hub.Downloader(dest_root=MODEL_ROOTS[0])
     ENGINE = Engine(args.model, args.model_id, ctx_dir, cache_dir,
                     draft_path=str(Path(args.draft_model).expanduser()) if args.draft_model else '')
 

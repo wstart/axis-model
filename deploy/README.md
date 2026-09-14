@@ -15,7 +15,7 @@ launchctl load ~/Library/LaunchAgents/com.local.mlxserver.plist
 launchctl list | grep mlxserver     # PID 和上次退出码
 launchctl unload ~/Library/LaunchAgents/com.local.mlxserver.plist   # 停
 launchctl load   ~/Library/LaunchAgents/com.local.mlxserver.plist   # 起
-tail -f ~/Library/Logs/QwenToggle/mlxserver.log                     # 日志
+tail -f ~/Library/Logs/AxisModel/server.log                     # 日志
 ```
 
 停之前先 unload，直接 kill 会被 KeepAlive 立刻拉起来。

@@ -163,9 +163,25 @@ enum ServerAPI {
         }
     }
 
-    static func health() -> Bool {
-        guard let j = get("/health", timeout: 2) else { return false }
-        return (j["status"] as? String) == "ok"
+    /// /health 的三种结果。模型加载期间服务还没开始监听，探到的是 down；
+    /// 加载失败后服务照常监听但没有模型，是 standby（error 说明原因）。
+    enum Health: Sendable, Equatable {
+        case down
+        case standby(error: String)
+        case ok(model: String)
+
+        /// 服务进程在、管理接口（下载、切模型）可用
+        var reachable: Bool { if case .down = self { return false }; return true }
+        /// 模型已加载，可以推理
+        var ready: Bool { if case .ok = self { return true }; return false }
+    }
+
+    static func health() -> Health {
+        guard let j = get("/health", timeout: 2) else { return .down }
+        if (j["status"] as? String) == "ok" {
+            return .ok(model: j["model"] as? String ?? "")
+        }
+        return .standby(error: j["error"] as? String ?? "")
     }
 
     static func stats() -> ServerStats? {

@@ -7,6 +7,12 @@ struct QwenToggleApp: App {
     @StateObject private var server = MLXServerController()
     @StateObject private var logStore = LogStore.shared
 
+    init() {
+        LoginItem.handleCommandLine()          // uninstall.sh 用的 --unregister-login-item
+        LoginItem.configureOnFirstLaunch()
+        Notifier.requestAuthorization()
+    }
+
     var body: some Scene {
         MenuBarExtra {
             MenuView(c: controller, s: server)
@@ -20,8 +26,7 @@ struct QwenToggleApp: App {
                     Text(String(format: "%.0f%%", server.download.percent))
                 }
             } else {
-                Image(systemName: (server.running || controller.modelLoaded)
-                      ? "cpu.fill" : "cpu")
+                Image(nsImage: StatusIcon.image(for: server.state))
             }
         }
         .menuBarExtraStyle(.window)
@@ -46,5 +51,35 @@ struct QwenToggleApp: App {
         }
         .defaultSize(width: 460, height: 560)
         .windowResizability(.contentSize)
+    }
+}
+
+/// 菜单栏图标：按服务状态着色。
+///
+/// MenuBarExtra 的 label 里 SF Symbol 默认按模板图渲染成单色，
+/// .foregroundStyle 不起作用；要变色只能自己生成 NSImage 并关掉 isTemplate。
+/// 颜色约定与面板圆点、install.sh 结尾的提示一致：
+/// 绿=运行中 · 橙=启动/停止中 · 黄=待命（无模型）· 灰=已停止。
+enum StatusIcon {
+    @MainActor private static var cache: [MLXServerController.State: NSImage] = [:]
+
+    @MainActor
+    static func image(for state: MLXServerController.State) -> NSImage {
+        if let img = cache[state] { return img }
+        let (name, color): (String, NSColor) = {
+            switch state {
+            case .running:    return ("cpu.fill", .systemGreen)
+            case .transition: return ("cpu.fill", .systemOrange)
+            case .standby:    return ("cpu", .systemYellow)
+            case .stopped:    return ("cpu", .systemGray)
+            }
+        }()
+        let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+            .applying(.init(paletteColors: [color]))
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: "Axis Model")!
+            .withSymbolConfiguration(cfg)!
+        img.isTemplate = false
+        cache[state] = img
+        return img
     }
 }

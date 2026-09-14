@@ -10,8 +10,16 @@ PURGE=0
 printf "${BOLD}▸ 停止服务${NC}\n"
 launchctl unload "$PLIST_PATH" 2>/dev/null && printf "  ${GREEN}✓${NC} LaunchAgent 已卸载\n" \
     || printf "  ${DIM}服务未在运行${NC}\n"
-pkill -f "QwenToggle.app/Contents/MacOS" 2>/dev/null && printf "  ${GREEN}✓${NC} 菜单栏应用已退出\n" || true
+pkill -f "Axis Model.app/Contents/MacOS" 2>/dev/null && printf "  ${GREEN}✓${NC} 菜单栏应用已退出\n" || true
+pkill -f "QwenToggle.app/Contents/MacOS" 2>/dev/null || true     # 旧版名字
 rm -f "$PLIST_PATH"
+
+printf "${BOLD}▸ 移除应用${NC}\n"
+# 登录项由应用自己用 SMAppService 注册，删 .app 前先注销，否则系统设置里会留一条失效项
+"/Applications/Axis Model.app/Contents/MacOS/QwenToggle" --unregister-login-item 2>/dev/null || true
+rm -rf "/Applications/Axis Model.app" "$HOME/Applications/Axis Model.app"
+defaults delete local.axismodel 2>/dev/null || true
+printf "  ${GREEN}✓${NC} Axis Model.app 与偏好设置\n"
 
 printf "${BOLD}▸ 清理数据${NC}\n"
 rm -rf "$HOME/Library/Caches/AxisModel" && printf "  ${GREEN}✓${NC} 前缀缓存\n"

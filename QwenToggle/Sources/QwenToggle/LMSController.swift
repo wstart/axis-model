@@ -10,11 +10,18 @@ enum Target {
     /// 加载参数：MLX 的 KV cache 动态分配，不必限制上下文
     static let loadArgs = ["--gpu", "max", "--parallel", "4"]
 
-    // 自建 MLX 服务
-    static let modelPath = "\(NSHomeDirectory())/Desktop/model/Qwen3.6-35B-A3B-8bit"
-    static let serverDir = "\(NSHomeDirectory())/Desktop/llm_deepseek/mlx_server"
-    static let port = 1234
-    static let contextDir = "\(NSHomeDirectory())/Library/Logs/QwenToggle/contexts"
+    // 自建 MLX 服务。应用装在 /Applications 后不知道仓库在哪，
+    // 服务代码目录、模型目录、解释器由 install.sh 写进 defaults（域 local.axismodel）。
+    private static let d = UserDefaults.standard
+    static var serverDir: String { d.string(forKey: "serverDir") ?? "" }
+    static var modelRoot: String { d.string(forKey: "modelRoot") ?? "\(NSHomeDirectory())/Desktop/model" }
+    static var python: String { d.string(forKey: "python") ?? "python3" }
+    static let port: Int = {
+        let p = UserDefaults.standard.integer(forKey: "port")
+        return p > 0 ? p : 1234
+    }()
+    static let contextDir = "\(NSHomeDirectory())/Library/Logs/AxisModel/contexts"
+    static let cacheDir = "\(NSHomeDirectory())/Library/Caches/AxisModel/prompt-cache"
 }
 
 /// lms 命令的执行结果

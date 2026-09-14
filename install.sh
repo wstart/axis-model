@@ -8,6 +8,9 @@ MODEL_ROOT="${AXIS_MODEL_ROOT:-$HOME/Desktop/model}"
 PLIST_LABEL="com.local.mlxserver"
 PLIST_PATH="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 PORT="${AXIS_PORT:-1234}"
+APP_NAME="Axis Model"
+APP_ID="local.axismodel"
+APP_DEST="${AXIS_APP_DEST:-/Applications}"
 
 say()  { printf "${BOLD}▸ %s${NC}\n" "$1"; }
 ok()   { printf "  ${GREEN}✓${NC} %s\n" "$1"; }
@@ -31,15 +34,26 @@ else
     ok "内存 ${MEM_GB} GB —— 可跑 8bit（约 37GB），质量更好"
 fi
 
-# Python：必须是真实解释器路径，pyenv shim 在 launchd 下会失败
-PY=""
-for cand in "$(command -v python3.13 || true)" "$(command -v python3.12 || true)" "$(command -v python3 || true)"; do
-    [[ -n "$cand" ]] || continue
+# Python：必须是真实解释器路径，pyenv shim 在 launchd 下会失败。
+# 优先选已经装了 mlx-lm 的解释器（已有服务在用的那个排最前）：机器上常常同时有
+# Homebrew 与 pyenv 的多个 Python，按版本号挑最新的会挑到一个没装 mlx-lm、
+# 且受 PEP 668 保护装不进去的，而旁边就有一个能用的。
+PREV_PY=""
+[[ -f "$PLIST_PATH" ]] && PREV_PY="$(grep -oE '<string>[^<]*python[^<]*</string>' "$PLIST_PATH" 2>/dev/null \
+                                      | head -1 | sed 's/<[^>]*>//g' || true)"
+CANDS=()
+for cand in "$PREV_PY" "$(command -v python3.13 || true)" "$(command -v python3.12 || true)" "$(command -v python3 || true)"; do
+    [[ -n "$cand" && -x "$cand" ]] || continue
     real="$("$cand" -c 'import sys; print(sys.executable)' 2>/dev/null || true)"
     [[ -n "$real" ]] || continue
     ver="$("$real" -c 'import sys; print("%d.%d"%sys.version_info[:2])' 2>/dev/null || echo 0)"
-    if [[ "$(printf '%s\n3.10\n' "$ver" | sort -V | head -1)" == "3.10" ]]; then PY="$real"; break; fi
+    [[ "$(printf '%s\n3.10\n' "$ver" | sort -V | head -1)" == "3.10" ]] && CANDS+=("$real")
 done
+PY=""
+for c in ${CANDS[@]+"${CANDS[@]}"}; do
+    if "$c" -c "import mlx_lm" 2>/dev/null; then PY="$c"; break; fi
+done
+[[ -n "$PY" || ${#CANDS[@]} -eq 0 ]] || PY="${CANDS[0]}"
 [[ -n "$PY" ]] || die "需要 Python 3.10+，请先安装（brew install python@3.12）"
 ok "Python $("$PY" -c 'import sys;print("%d.%d.%d"%sys.version_info[:3])') → $PY"
 
@@ -66,7 +80,10 @@ if "$PY" -c "import mlx_lm" 2>/dev/null; then
 else
     dim "安装 mlx-lm（首次约 1-2 分钟）…"
     "$PY" -m pip install -q --upgrade pip >/dev/null 2>&1 || true
-    "$PY" -m pip install -q mlx-lm || die "mlx-lm 安装失败"
+    # Homebrew 的 Python 受 PEP 668 保护，直接装会被拒；退回装到用户目录
+    "$PY" -m pip install -q mlx-lm 2>/dev/null \
+        || "$PY" -m pip install -q --user --break-system-packages mlx-lm \
+        || die "mlx-lm 安装失败"
     ok "mlx-lm 已安装"
 fi
 
@@ -82,12 +99,6 @@ else
 fi
 
 mkdir -p "$MODEL_ROOT"
-[[ -f "$MODEL_ROOT/hfd.sh" ]] || {
-    dim "获取 hfd.sh 下载器…"
-    curl -fsSL https://hf-mirror.com/hfd/hfd.sh -o "$MODEL_ROOT/hfd.sh" 2>/dev/null \
-        && chmod +x "$MODEL_ROOT/hfd.sh" && ok "hfd.sh 就绪" \
-        || warn "hfd.sh 获取失败，模型库下载功能不可用"
-}
 
 # ---------- 3. 选模型 ----------
 say "准备模型"
@@ -103,13 +114,22 @@ find_models() {
 }
 
 MODEL_PATH=""
-mapfile -t FOUND < <(find_models) 2>/dev/null || FOUND=()
+# 不用 mapfile：macOS 自带的 bash 3.2 没有它，会静默得到空数组，
+# 明明有九个模型也提示「未发现本地模型」去下载
+FOUND=()
+while IFS= read -r line; do [[ -n "$line" ]] && FOUND+=("$line"); done < <(find_models)
 if (( ${#FOUND[@]} > 0 )); then
     ok "发现 ${#FOUND[@]} 个本地模型"
     for m in "${FOUND[@]}"; do
         dim "$(basename "$m")  ($(du -sh "$m" 2>/dev/null | cut -f1))"
     done
     MODEL_PATH="${FOUND[0]}"
+    # 已有服务在跑的话沿用它正在用的模型，重装/迁移不该悄悄换模型
+    if [[ -f "$PLIST_PATH" ]]; then
+        PREV="$(grep -A1 -- '--model</string>' "$PLIST_PATH" 2>/dev/null \
+                | grep -oE '<string>[^<]+</string>' | tail -1 | sed 's/<[^>]*>//g' || true)"
+        [[ -n "$PREV" && -f "$PREV/config.json" ]] && MODEL_PATH="$PREV"
+    fi
     ok "默认使用：$(basename "$MODEL_PATH")（可在菜单栏切换）"
 else
     # 该仓库把 2/4/6/8-bit 放在各自子目录里（整仓 94.7 GB），只取需要的那份
@@ -141,12 +161,21 @@ else
     fi
 fi
 
-# ---------- 4. 编译应用 ----------
-say "编译菜单栏应用"
+# ---------- 4. 编译并安装应用 ----------
+say "编译并安装菜单栏应用"
+# 旧实例在跑的话先退出：覆盖 .app 后旧进程还挂着旧界面，看起来像没更新
+pkill -f "$APP_NAME.app/Contents/MacOS" 2>/dev/null || true
+pkill -f "QwenToggle.app/Contents/MacOS" 2>/dev/null || true
 cd "$REPO_DIR/QwenToggle"
-./build.sh >/dev/null 2>&1 || die "编译失败，试试单独运行 QwenToggle/build.sh 看报错"
-ok "QwenToggle.app 已生成"
+./build.sh "$APP_DEST" >/dev/null 2>&1 || die "编译失败，试试单独运行 QwenToggle/build.sh 看报错"
+ok "$APP_DEST/$APP_NAME.app 已安装（首次启动会自动加入登录项）"
 cd "$REPO_DIR"
+# 应用装在 /Applications 后不知道仓库在哪，服务代码位置、模型目录、
+# 解释器路径都写进 defaults，供无 launchd 时的兜底启动和目录选择器用
+defaults write "$APP_ID" serverDir -string "$REPO_DIR/mlx_server"
+defaults write "$APP_ID" modelRoot -string "$MODEL_ROOT"
+defaults write "$APP_ID" python -string "$PY"
+defaults write "$APP_ID" port -int "$PORT"
 
 # ---------- 5. 配置服务 ----------
 say "配置推理服务"
@@ -223,7 +252,7 @@ for i in $(seq 1 60); do
     (( i == 60 )) && warn "启动超时，看日志：tail -f ~/Library/Logs/AxisModel/server.log"
 done
 
-open "$REPO_DIR/QwenToggle/QwenToggle.app" 2>/dev/null && ok "菜单栏应用已启动"
+open "$APP_DEST/$APP_NAME.app" 2>/dev/null && ok "菜单栏应用已启动"
 
 # ---------- 完成 ----------
 cat <<DONE
@@ -239,7 +268,8 @@ $(printf "${GREEN}${BOLD}安装完成${NC}")
 
   模型名固定为 axis_model，之后在菜单栏换任何模型都不用改这三行。
 
-  $(printf "${DIM}菜单栏图标 → 切模型、看速度与缓存、搜索下载新模型${NC}")
+  $(printf "${DIM}菜单栏图标：绿=运行中 · 橙=启动中 · 黄=待命(无模型) · 灰=已停止${NC}")
+  $(printf "${DIM}点开可切模型、看速度与缓存、粘贴链接下载新模型；启停时会有系统通知${NC}")
   $(printf "${DIM}日志：tail -f ~/Library/Logs/AxisModel/server.log${NC}")
   $(printf "${DIM}卸载：./uninstall.sh${NC}")
 
