@@ -13,6 +13,9 @@ if [[ "${AXIS_UPDATE_COPY:-}" != "1" ]]; then
     AXIS_UPDATE_COPY=1 exec bash "$TMP" "$REPO_DIR" "$@"
 fi
 REPO_DIR="$1"; shift
+# 应用通过 launchd 环境启动本脚本时没有任何 locale，bash 会按单字节切分
+# 中文标点，`$AFTER（` 这种写法会被当成变量名 AFTER\xef 而报 unbound variable
+export LANG="${LANG:-en_US.UTF-8}"
 # --force：仓库已是最新也照样重编译、重启。应用首次引导更新时（旧版本里还没有
 # 本脚本）会先自己 git pull，再以 --force 调用刚拉下来的脚本完成剩余步骤。
 FORCE=0
@@ -75,7 +78,7 @@ ok "$APP_DEST/$APP_NAME.app"
 # ---------- 3. 重启服务与应用 ----------
 say "重启"
 # 先退应用再重启服务：否则旧应用会先弹一条「连接中断」，紧接着又被杀掉
-pkill -f "$APP_NAME.app/Contents/MacOS" 2>/dev/null || true
+pkill -f "^$APP_DEST/$APP_NAME.app/Contents/MacOS/" 2>/dev/null || true
 
 if [[ -f "$PLIST_PATH" ]]; then
     # kickstart -k 发 SIGTERM，服务会先把前缀缓存存盘再退出，起来后直接接上
@@ -97,4 +100,4 @@ fi
 sleep 1
 open "$APP_DEST/$APP_NAME.app" && ok "菜单栏应用已重启"
 
-printf "\n${GREEN}${BOLD}更新完成${NC}  $BEFORE → $AFTER（$BEHIND 个提交）\n\n"
+printf "\n${GREEN}${BOLD}更新完成${NC}  %s → %s（%s 个提交）\n\n" "$BEFORE" "$AFTER" "$BEHIND"

@@ -148,8 +148,8 @@ fi
 # ---------- 4. 编译并安装应用 ----------
 say "编译并安装菜单栏应用"
 # 旧实例在跑的话先退出：覆盖 .app 后旧进程还挂着旧界面，看起来像没更新
-pkill -f "$APP_NAME.app/Contents/MacOS" 2>/dev/null || true
-pkill -f "QwenToggle.app/Contents/MacOS" 2>/dev/null || true
+pkill -f "^$APP_DEST/$APP_NAME.app/Contents/MacOS/" 2>/dev/null || true
+pkill -f "/QwenToggle.app/Contents/MacOS/" 2>/dev/null || true
 cd "$REPO_DIR/QwenToggle"
 ./build.sh "$APP_DEST" >/dev/null 2>&1 || die "编译失败，试试单独运行 QwenToggle/build.sh 看报错"
 ok "$APP_DEST/$APP_NAME.app 已安装（首次启动会自动加入登录项）"
