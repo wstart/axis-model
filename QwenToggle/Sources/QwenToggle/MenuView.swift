@@ -4,11 +4,15 @@ import AppKit
 struct MenuView: View {
     @ObservedObject var c: LMSController
     @ObservedObject var s: MLXServerController
+    @ObservedObject var u: Updater
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if u.behind > 0 || u.updating {
+                updateBanner.padding(.top, 10)
+            }
             Divider().padding(.vertical, 10)
             ServerPanel(s: s)
             Divider().padding(.vertical, 10)
@@ -50,6 +54,46 @@ struct MenuView: View {
                     if !LoginItem.set(on) { loginItemOn = LoginItem.enabled }
                 }
         }
+    }
+
+    // MARK: 更新
+
+    /// 有新版本时紧贴标题显示，比藏在底部一行小字醒目；点「更新」会重启服务与本应用
+    private var updateBanner: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(u.updating ? "正在更新…" : "有新版本 · 落后 \(u.behind) 个提交")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Text(u.updating ? "服务与本应用稍后会自动重启"
+                                    : "更新会重启推理服务（缓存先存盘），正在跑的请求会中断")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if u.updating {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("更新") { u.update() }
+                        .controlSize(.small)
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+            if !u.summary.isEmpty && !u.updating {
+                ForEach(u.summary.prefix(3), id: \.self) { line in
+                    Text("· " + line)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(9)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.blue.opacity(0.08)))
     }
 
     // MARK: 标题
@@ -315,6 +359,13 @@ struct MenuView: View {
 
     // MARK: 底部
 
+    private var updateHelp: String {
+        if let e = u.error { return "上次检查失败：\(e)" }
+        guard let t = u.lastChecked else { return "每 6 小时自动检查一次" }
+        let f = DateFormatter(); f.dateFormat = "HH:mm"
+        return u.behind > 0 ? "上次检查 \(f.string(from: t))" : "已是最新 · 上次检查 \(f.string(from: t))"
+    }
+
     private var footer: some View {
         HStack {
             Button {
@@ -326,6 +377,20 @@ struct MenuView: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
+
+            if u.available {
+                Button {
+                    u.check()
+                } label: {
+                    Label(u.checking ? "检查中…" : "检查更新", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 11))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .disabled(u.checking || u.updating)
+                .padding(.leading, 10)
+                .help(updateHelp)
+            }
 
             Spacer()
 

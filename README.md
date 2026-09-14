@@ -82,6 +82,16 @@ git clone https://github.com/wstart/axis-model && cd axis-model
 
 卸载会停服务、删 LaunchAgent、移除 `/Applications/Axis Model.app` 及其登录项。
 
+更新：菜单栏应用每 6 小时 `git fetch` 一次，落后 `origin/main` 时发系统通知，
+面板顶部出现「有新版本 · 落后 N 个提交」和「更新」按钮；点一下就拉代码、
+重编译应用、重启服务（缓存先存盘）并重启应用。等价于手工跑：
+
+```bash
+./update.sh
+```
+
+不会在你不知情时重启服务——更新时机始终由你点击决定。
+
 <details>
 <summary>手动部署（不用脚本）</summary>
 

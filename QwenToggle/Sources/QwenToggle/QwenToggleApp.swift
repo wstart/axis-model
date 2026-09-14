@@ -5,6 +5,7 @@ import AppKit
 struct QwenToggleApp: App {
     @StateObject private var controller = LMSController()
     @StateObject private var server = MLXServerController()
+    @StateObject private var updater = Updater()
     @StateObject private var logStore = LogStore.shared
 
     init() {
@@ -15,7 +16,7 @@ struct QwenToggleApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuView(c: controller, s: server)
+            MenuView(c: controller, s: server, u: updater)
                 .onAppear { controller.start() }
         } label: {
             // 下载中直接把百分比写在菜单栏上：这是唯一不用点开就能看到的
