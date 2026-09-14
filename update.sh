@@ -13,9 +13,8 @@ if [[ "${AXIS_UPDATE_COPY:-}" != "1" ]]; then
     AXIS_UPDATE_COPY=1 exec bash "$TMP" "$REPO_DIR" "$@"
 fi
 REPO_DIR="$1"; shift
-# 应用通过 launchd 环境启动本脚本时没有任何 locale，bash 会按单字节切分
-# 中文标点，`$AFTER（` 这种写法会被当成变量名 AFTER\xef 而报 unbound variable
-export LANG="${LANG:-en_US.UTF-8}"
+# 注意：变量后面紧跟中文标点时必须写成 ${VAR}。macOS 自带的 bash 3.2 在
+# UTF-8 locale 下会把 `$AFTER（` 切成变量名 AFTER\xef，报 unbound variable。
 # --force：仓库已是最新也照样重编译、重启。应用首次引导更新时（旧版本里还没有
 # 本脚本）会先自己 git pull，再以 --force 调用刚拉下来的脚本完成剩余步骤。
 FORCE=0
@@ -53,7 +52,7 @@ git fetch -q origin main || die "git fetch 失败，检查网络"
 BEFORE="$(git rev-parse --short HEAD)"
 BEHIND="$(git rev-list --count HEAD..origin/main)"
 if (( BEHIND == 0 )); then
-    ok "已是最新（$BEFORE）"
+    ok "已是最新（${BEFORE}）"
     (( FORCE )) || exit 0
     dim "--force：继续重编译与重启"
     AFTER="$BEFORE"

@@ -54,7 +54,7 @@ PLIST
 codesign --force --deep --sign - "$APP_DIR" 2>/dev/null || echo "  (签名跳过，不影响本地运行)"
 
 if [ "$DEST" != "." ]; then
-    echo "▸ 安装到 $DEST…"
+    echo "▸ 安装到 ${DEST}…"
     rm -rf "$DEST/$APP_DIR"
     cp -R "$APP_DIR" "$DEST/"
     echo "✅ 完成：$DEST/$APP_DIR"

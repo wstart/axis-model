@@ -29,7 +29,7 @@ if (( PURGE )); then
     MODEL_ROOT="${AXIS_MODEL_ROOT:-$HOME/Desktop/model}"
     if [[ -d "$MODEL_ROOT" ]]; then
         SZ=$(du -sh "$MODEL_ROOT" 2>/dev/null | cut -f1)
-        printf "  ${YELLOW}!${NC} 即将删除模型目录 $MODEL_ROOT（$SZ），不可恢复\n"
+        printf "  ${YELLOW}!${NC} 即将删除模型目录 ${MODEL_ROOT}（${SZ}），不可恢复\n"
         printf "  确认？[y/N] "
         read -r a </dev/tty || a="n"
         [[ "$a" =~ ^[Yy] ]] && rm -rf "$MODEL_ROOT" && printf "  ${GREEN}✓${NC} 模型已删除\n" \
