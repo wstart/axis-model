@@ -143,19 +143,57 @@ def human(n: float) -> str:
     return f"{n:.1f}PB"
 
 
-def dir_size(p: Path) -> int:
-    """已真实落盘的字节数。
+def aria2_done(ctrl: Path) -> int | None:
+    """aria2 控制文件（.aria2）里记录的已下载字节数，读不懂时为 None。
 
-    必须数实占块（st_blocks）而不是表观大小（st_size）：多连接下载会往
-    文件的各个偏移并发写入，文件立刻变成稀疏文件——st_size 早早跳到接近
-    满值然后不再增长，而进度和卡住检测都依赖这个数，结果就是把一个正常
-    传输中的下载误判成「无进展」并掐掉重启。st_blocks 只算真正写下去的。
+    格式见 aria2 文档「Control File」，版本 1 为大端序：已完成的 piece 记在
+    位图里，下到一半的 piece 各自另有块位图（每块 16 KiB）。
+    """
+    try:
+        b = ctrl.read_bytes()
+        order = "big" if int.from_bytes(b[:2], "big") == 1 else sys.byteorder
+
+        def u(o: int, n: int) -> int:
+            return int.from_bytes(b[o:o + n], order)
+
+        o = 10 + u(6, 4)                          # 版本、扩展位、info hash
+        plen, total = u(o, 4), u(o + 4, 8)
+        o += 20                                   # piece 长度、总长、上传量
+        blen = u(o, 4)
+        bits = b[o + 4:o + 4 + blen]
+        o += 4 + blen
+        n = (total + plen - 1) // plen
+        done = sum(bin(x).count("1") for x in bits) * plen
+        if n and bits[(n - 1) >> 3] & (0x80 >> ((n - 1) & 7)):
+            done -= n * plen - total              # 最后一片不足一个 piece
+        for _ in range(u(o, 4)):                  # 下到一半的 piece
+            length, pblen = u(o + 8, 4), u(o + 12, 4)
+            done += min(length, sum(bin(x).count("1") for x in b[o + 16:o + 16 + pblen]) * 16384)
+            o += 12 + pblen
+        return min(done, total) if plen and len(bits) * 8 >= n else None
+    except (OSError, IndexError):
+        return None
+
+
+def dir_size(p: Path) -> int:
+    """已真实下载的字节数，进度与卡住检测都靠它。
+
+    下载中的文件以 aria2 控制文件的记录为准，下完（控制文件被删）后按文件大小算。
+    不能数实占块：多段并发写入时 APFS 会给每个写入流预留空间，开头几秒就虚报
+    上百 MB、大文件可达数 GB，之后真实下载在继续它却不涨，卡住检测会把健康的
+    下载掐掉重启。也不能用下载中文件的表观大小：多段写入让它立刻接近满值。
     """
     total = 0
     for f in p.rglob("*"):
         try:
-            if f.is_file():
-                total += f.stat().st_blocks * 512
+            if not f.is_file() or f.suffix == ".aria2":
+                continue
+            ctrl = f.with_name(f.name + ".aria2")
+            if not ctrl.exists():
+                total += f.stat().st_size
+                continue
+            done = aria2_done(ctrl)
+            total += done if done is not None else f.stat().st_blocks * 512
         except OSError:
             pass
     return total
@@ -193,11 +231,10 @@ def run_aria(listing: Path, dest: Path, threads: int, jobs: int) -> subprocess.P
         "--split=8", "--min-split-size=20M",
         "--continue=true", "--auto-file-renaming=false",
         "--allow-overwrite=true",
-        # 关键：默认的预分配会让文件一开始就占满磁盘空间，而进度和卡住检测
-        # 都是靠 du 数实占块算的 —— 大文件一启动 du 就跳到满值再也不动，
-        # 于是健康的下载会被误判成「无进展」而反复重启，最终放弃。
-        # none 让文件按写入稀疏增长，du 才反映真实下载量。
+        # 不预分配：大文件不必一开始就占满磁盘
         "--file-allocation=none",
+        # 进度与卡住检测读控制文件（见 dir_size），默认 60 秒才存一次太滞后
+        "--auto-save-interval=2",
         "--console-log-level=warn", "--summary-interval=0",
         # 连接层面的自愈；卡死检测在外层按体积增长兜底
         "--max-tries=5", "--retry-wait=3",

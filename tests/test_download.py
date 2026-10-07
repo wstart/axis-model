@@ -54,3 +54,88 @@ def test_modelscope_links_are_recognized():
         assert hfgrab.parse_repo_id(link) == "mlx-community/Qwen3-0.6B-4bit"
     # 原有的镜像链接与子目录写法不受影响
     assert hub.parse_repo_ref("https://hf-mirror.com/o/r/tree/main/8-bit") == ("o/r", "8-bit")
+
+
+# ---------- 下载进度必须反映真实下载量 ----------
+
+import shutil
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+SIZE = 256 << 20            # 虚拟文件 256 MiB，内容按偏移现算，不占磁盘
+
+
+class _Throttled(BaseHTTPRequestHandler):
+    """支持 Range 的限速文件服务，记录实际发出的字节数。"""
+    protocol_version = "HTTP/1.1"
+    sent = 0
+    lock = threading.Lock()
+
+    def log_message(self, *a):
+        pass
+
+    def _range(self):
+        r = self.headers.get("Range")
+        if not r:
+            return 0, SIZE - 1
+        a, _, b = r.split("=", 1)[1].partition("-")
+        return int(a), (int(b) if b else SIZE - 1)
+
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Content-Length", str(SIZE))
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+
+    def do_GET(self):
+        a, b = self._range()
+        self.send_response(206 if self.headers.get("Range") else 200)
+        self.send_header("Content-Length", str(b - a + 1))
+        self.send_header("Content-Range", f"bytes {a}-{b}/{SIZE}")
+        self.send_header("Accept-Ranges", "bytes")
+        self.end_headers()
+        chunk = bytes(range(256)) * 256                 # 64 KiB，非零，避免被当成空洞
+        pos = a
+        try:
+            while pos <= b:
+                n = min(len(chunk), b - pos + 1)
+                self.wfile.write(chunk[:n])
+                with _Throttled.lock:
+                    _Throttled.sent += n
+                pos += n
+                time.sleep(0.05)                        # 每连接约 1.3 MB/s
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+@pytest.mark.skipif(not shutil.which("aria2c"), reason="需要 aria2c")
+def test_progress_matches_bytes_actually_downloaded(tmp_path):
+    """多段并发写入时 APFS 会给每个写入流预留空间，按实占块统计会把进度虚报
+    上百 MB（大文件可达数 GB），之后又长时间不涨，被误判为卡死而反复重启。"""
+    _Throttled.sent = 0
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Throttled)
+    srv.daemon_threads = True
+    srv.handle_error = lambda *a: None          # aria2c 被终止时的连接重置不算错误
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+    # 3 个分片同时下，每个 8 段：与 hfgrab 下大模型时的写入方式一致
+    files = [{"path": f"model-{i}.safetensors", "size": SIZE, "url": f"{base}/model-{i}.safetensors"}
+             for i in range(3)]
+    listing = hfgrab.build_aria_input("o/r", files, tmp_path, "main", False, None)
+    proc = hfgrab.run_aria(listing, tmp_path, threads=8, jobs=5)
+    try:
+        time.sleep(5)
+        measured, sent = hfgrab.dir_size(tmp_path), _Throttled.sent
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+        srv.shutdown()
+    assert sent > 0
+    # 不能多报，也不能因为统计滞后而几乎不涨
+    assert measured <= sent + (2 << 20), f"进度 {measured >> 20} MiB，实际只收到 {sent >> 20} MiB"
+    assert measured >= sent * 0.4, f"进度 {measured >> 20} MiB 远低于实际 {sent >> 20} MiB"

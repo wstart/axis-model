@@ -225,11 +225,10 @@ class Downloader:
             return {"ok": True, "repo": repo_id, "dest": str(dest)}
 
     def _dir_gb(self, p: str) -> float:
-        """已落盘体积（十进制 GB，与 HF API 的 total_gb 同单位）。
+        """已下载体积（十进制 GB，与 HF API 的 total_gb 同单位）。
 
-        复用 hfgrab.dir_size：它数实占块而非表观大小。多连接下载会把文件
-        写成稀疏文件，表观大小一开始就跳到满值，用 du/st_size 都会把健康的
-        下载误判成「无进展」。
+        复用 hfgrab.dir_size：下载中的文件读 aria2 控制文件，不数实占块，
+        也不看表观大小——两者在多段并发写入时都会虚高。
         """
         try:
             return round(hfgrab.dir_size(Path(p)) / 1e9, 2)
@@ -272,7 +271,7 @@ class Downloader:
             total = st.get("total_gb") or 0
             st.update({
                 "size_gb": size,
-                # 实占块含块对齐开销，可能略超 100，夹住
+                # 体积查询拿不到时 total 可能偏小，夹住
                 "percent": min(100.0, round(size / total * 100, 1)) if total else None,
                 "speed_mbps": round(size * 1000 / elapsed, 1),
                 "elapsed_s": round(elapsed),
