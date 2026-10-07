@@ -51,23 +51,37 @@ class CachePool:
                 # 否则即便公共前缀很长，拿到手也只能整个重建，等于白选。
                 best, best_len = None, 0
                 longest_common = 0          # 仅用于诊断
+                src, fork_at = None, 0      # 接不上时的分叉来源
                 for k, m in self.slots.items():
                     n = self._common_len(m.tokens, prompt_tokens)
                     longest_common = max(longest_common, n)
                     if n == len(m.tokens) and n > best_len and n >= self.min_prefix:
                         best, best_len = k, n
-
-                if self.slots:
-                    if best is not None:
-                        print(f"[缓存] 复用 {best[:8]}：接上 {best_len}/{len(prompt_tokens)} token",
-                              flush=True)
-                    else:
-                        print(f"[缓存] 新建槽：最长公共前缀 {longest_common}/{len(prompt_tokens)}"
-                              f"，但槽内容不是它的前缀（多出的部分无法裁剪）", flush=True)
+                    p = m.fork_point(min(n, len(prompt_tokens) - 1))
+                    if p > fork_at:
+                        src, fork_at = k, p
 
                 if best is not None:
+                    print(f"[缓存] 复用 {best[:8]}：接上 {best_len}/{len(prompt_tokens)} token",
+                          flush=True)
                     self.slots.move_to_end(best)
                     return self.slots[best]
+
+                # 没有槽能直接接上，但某槽在公共前缀内存过检查点：从那里分叉，
+                # 同一系统提示的新会话、共用大段前缀的新项目都不必从零预填
+                if src is not None and fork_at >= self.min_prefix:
+                    mgr = self.slots[src].fork(fork_at)
+                    print(f"[缓存] 从 {src[:8]} 分叉：接上 {fork_at}/{len(prompt_tokens)} token",
+                          flush=True)
+                    self.slots[key] = mgr
+                    self.slots.move_to_end(key)
+                    while len(self.slots) > self.max_slots:
+                        self._evict()
+                    return mgr
+
+                if self.slots:
+                    print(f"[缓存] 新建槽：最长公共前缀 {longest_common}/{len(prompt_tokens)}"
+                          f"，但槽内容不是它的前缀（多出的部分无法裁剪）", flush=True)
 
             if key in self.slots:
                 self.slots.move_to_end(key)

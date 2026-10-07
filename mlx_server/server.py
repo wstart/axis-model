@@ -546,6 +546,9 @@ class Engine:
         snapped_len = max(0, min(snapped_len, len(ids) - 1))
         fed = cached_n          # cache 实际已算到的位置
         snap = None
+        # 冷构建的槽沿途存检查点，之后的新会话 / 新项目可从这里分叉
+        cold = cached_n == 0
+        every = slot.CHECKPOINT_EVERY
 
         def _prefill(seq: list[int]):
             nonlocal fed
@@ -556,6 +559,8 @@ class Engine:
                 self.model(mx.array(chunk)[None], cache=cache)
                 mx.eval([c.state for c in cache])
                 fed += len(chunk)
+                if cold and fed % every == 0:
+                    slot.checkpoint(fed, cache)
 
         pieces: list[str] = []
         produced: list[int] = []
@@ -566,6 +571,8 @@ class Engine:
             if snapped_len > cached_n:
                 _prefill(ids[cached_n:snapped_len])
             snap = slot.capture(cache)
+            if cold:
+                slot.checkpoint(snapped_len, cache)     # 系统提示结尾：同目录新会话从这里分叉
 
             # 第二段：喂完本轮提问，留最后一个 token 启动生成
             tail = ids[snapped_len:-1]

@@ -24,12 +24,17 @@ from mlx_lm.models.cache import (
 class PromptCacheManager:
     """单模型的前缀缓存。推理本身是串行的，这里同样用一把锁保护。"""
 
+    # 冷构建时每隔这么多 token 存一份检查点，新项目可从不超过公共前缀的最近一处分叉
+    CHECKPOINT_EVERY = 4096
+
     def __init__(self, model: Any, min_reuse: int = 16):
         self.model = model
         self.min_reuse = min_reuse          # 少于这个数量的复用不值得，直接重建
         self.lock = threading.Lock()
         self.cache: list | None = None
         self.tokens: list[int] = []         # cache 当前对应的 token 序列
+        # 位置 → 该处的快照。槽随对话往后走之后，新会话 / 新项目仍可从这些位置分叉
+        self.checkpoints: dict[int, list] = {}
         self.hits = 0
         self.misses = 0
         self.appends = 0                    # 纯追加复用次数
@@ -53,6 +58,7 @@ class PromptCacheManager:
     def reset(self):
         self.cache = make_prompt_cache(self.model)
         self.tokens = []
+        self.checkpoints = {}
 
     @staticmethod
     def _common_prefix(a: list[int], b: list[int]) -> int:
@@ -101,6 +107,7 @@ class PromptCacheManager:
         trimmed = trim_prompt_cache(self.cache, extra)
         if trimmed != extra:
             return self._rebuild(prompt_tokens)
+        self.checkpoints = {p: s for p, s in self.checkpoints.items() if p <= common}
 
         self.hits += 1
         self.tokens = list(prompt_tokens)
@@ -150,6 +157,37 @@ class PromptCacheManager:
         if snap is not None and self.cache is not None:
             self.restore(self.cache, snap)
         self.tokens = list(prompt_tokens)
+        # 超出已提交位置的检查点对应的是被丢弃的内容
+        self.checkpoints = {p: s for p, s in self.checkpoints.items() if p <= len(self.tokens)}
+
+    # ---------- 分叉 ----------
+    # 混合注意力的递推状态回不到任意位置，槽一旦随对话往后走，
+    # 同一系统提示的新会话、共用大段前缀的新项目就只能从零预填。
+    # 在若干位置存下快照：KV 部分按 offset 切片即可取回，递推状态用快照里的。
+
+    def checkpoint(self, pos: int, cache: list):
+        if all(type(x).__name__ in ("KVCache", "ArraysCache") for x in cache):
+            self.checkpoints[pos] = self.capture(cache)
+
+    def fork_point(self, limit: int) -> int:
+        """不超过 limit 的最近检查点，没有则 0。"""
+        return max((p for p in self.checkpoints if p <= limit), default=0)
+
+    def fork(self, pos: int) -> "PromptCacheManager":
+        """从 pos 处的检查点分出一个新槽。新槽有自己的数组，不会和原槽互相写坏。"""
+        new = PromptCacheManager(self.model, self.min_reuse)
+        new.can_trim = self.can_trim
+        new.cache = make_prompt_cache(self.model)
+        for dst, src, (kind, val) in zip(new.cache, self.cache, self.checkpoints[pos]):
+            if kind == "offset":
+                dst.keys = src.keys[..., :pos, :]
+                dst.values = src.values[..., :pos, :]
+                dst.offset = pos
+            else:
+                dst.state = list(val) if isinstance(val, list) else val
+        new.tokens = self.tokens[:pos]
+        new.checkpoints = {p: s for p, s in self.checkpoints.items() if p <= pos}
+        return new
 
     def commit(self, generated: list[int]):
         """（保留旧接口）把生成的 token 也算进缓存序列。"""
@@ -158,6 +196,7 @@ class PromptCacheManager:
     def invalidate(self):
         self.cache = None
         self.tokens = []
+        self.checkpoints = {}
 
     # ---------- 持久化 ----------
     # 大 prompt 的首次 prefill 要几分钟（3 万 token ≈ 160 秒）。
