@@ -139,3 +139,61 @@ def test_progress_matches_bytes_actually_downloaded(tmp_path):
     # 不能多报，也不能因为统计滞后而几乎不涨
     assert measured <= sent + (2 << 20), f"进度 {measured >> 20} MiB，实际只收到 {sent >> 20} MiB"
     assert measured >= sent * 0.4, f"进度 {measured >> 20} MiB 远低于实际 {sent >> 20} MiB"
+
+
+# ---------- ModelScope 查询要扛住网络抖动 ----------
+
+import io
+import json
+import urllib.error
+
+
+class _Resp(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def _listing():
+    return _Resp(json.dumps({"Code": 200, "Data": {"Files": [
+        {"Path": "model.safetensors", "Size": 5, "Sha256": SHA, "Type": "blob"}]}}).encode())
+
+
+def test_modelscope_query_retries_transient_errors(monkeypatch):
+    """查询偶发失败时原先直接当作「没有」，整仓静默退回镜像，大模型要多下几个小时。"""
+    calls = []
+
+    def flaky(req, timeout=0):
+        calls.append(1)
+        if len(calls) == 1:
+            raise urllib.error.URLError("timed out")
+        return _listing()
+
+    monkeypatch.setattr(hfgrab.urllib.request, "urlopen", flaky)
+    monkeypatch.setattr(hfgrab.time, "sleep", lambda s: None)
+    assert hfgrab.modelscope_files("o/r") == {"model.safetensors": {"size": 5, "sha256": SHA}}
+
+
+def test_modelscope_missing_repo_is_not_an_error(monkeypatch):
+    """仓库不存在（404）是确定的答案，不必重试，也和查询失败区分开。"""
+    calls = []
+
+    def not_found(req, timeout=0):
+        calls.append(1)
+        raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+
+    monkeypatch.setattr(hfgrab.urllib.request, "urlopen", not_found)
+    monkeypatch.setattr(hfgrab.time, "sleep", lambda s: None)
+    assert hfgrab.modelscope_files("o/r") == {}
+    assert len(calls) == 1
+
+
+def test_modelscope_unreachable_returns_none(monkeypatch):
+    def down(req, timeout=0):
+        raise urllib.error.URLError("unreachable")
+
+    monkeypatch.setattr(hfgrab.urllib.request, "urlopen", down)
+    monkeypatch.setattr(hfgrab.time, "sleep", lambda s: None)
+    assert hfgrab.modelscope_files("o/r") is None

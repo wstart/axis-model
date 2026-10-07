@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -102,17 +103,30 @@ def repo_info(repo: str, is_dataset: bool = False) -> dict[str, Any]:
 
 
 def modelscope_files(repo: str) -> dict[str, dict[str, Any]] | None:
-    """ModelScope 上同名仓库的文件清单 {路径: {size, sha256}}；没有这个仓库或查不到时为 None。"""
+    """ModelScope 上同名仓库的文件清单 {路径: {size, sha256}}。
+
+    没有这个仓库时为空 dict；网络出错重试 3 次仍失败时为 None。偶发失败若直接
+    当作「没有」，整仓会静默退回镜像，大模型要多下几个小时。
+    """
     url = (f"{MODELSCOPE}/api/v1/models/{urllib.parse.quote(repo)}/repo/files"
            f"?Revision=master&Recursive=true")
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": f"hfgrab/{__version__}"})
-        with urllib.request.urlopen(req, timeout=25) as r:
-            d = json.loads(r.read())
-    except Exception:  # noqa: BLE001
+    req = urllib.request.Request(url, headers={"User-Agent": f"hfgrab/{__version__}"})
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(req, timeout=25) as r:
+                d = json.loads(r.read())
+            break
+        except urllib.error.HTTPError as e:
+            if e.code == 404:                       # 仓库不存在，确定的答案
+                return {}
+        except Exception:  # noqa: BLE001
+            pass
+        if attempt < 2:
+            time.sleep(2 * (attempt + 1))
+    else:
         return None
     if d.get("Code") != 200:
-        return None
+        return {}
     return {f["Path"]: {"size": f.get("Size") or 0, "sha256": f.get("Sha256")}
             for f in (d.get("Data") or {}).get("Files") or [] if f.get("Type") == "blob"}
 
@@ -290,6 +304,8 @@ def download(repo: str, dest_root: Path, *, threads: int, jobs: int,
        + (f"，下载量 {info['downloads']:,}" if info["downloads"] else "")
        + (f"（仅 {subdir}/）" if subdir else ""))
     use_modelscope(repo, info["files"], ms)
+    if ms is None and not is_dataset:
+        warn("ModelScope 查询失败（已重试 3 次），本次全部走镜像")
     via_ms = [f for f in info["files"] if f.get("url")]
     if via_ms:
         ok(f"其中 {len(via_ms)} 个文件（{human(sum(f['size'] for f in via_ms))}）走 ModelScope 国内 CDN"
