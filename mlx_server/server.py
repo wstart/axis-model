@@ -23,7 +23,9 @@ import argparse
 import json
 import os
 import queue
+import select
 import signal
+import socket
 import sys
 import threading
 import time
@@ -198,6 +200,10 @@ class ModelNotLoaded(RuntimeError):
     """待命模式下调推理接口。用独立类型，Handler 才能回 503 而不是 500。"""
 
 
+class Cancelled(RuntimeError):
+    """客户端已断开，推理提前停下。"""
+
+
 class Engine:
     """MLX 的 GPU stream 是线程本地的，模型加载和所有推理必须在同一个线程里做，
     否则换线程会报 "There is no Stream(gpu, N) in current thread"。
@@ -288,6 +294,8 @@ class Engine:
                     task["result"] = self._switch_model_sync(task["path"], task["id"])
                 else:
                     task["result"] = self._generate_sync(task["body"])
+            except Cancelled as e:
+                task["error"] = e
             except Exception as e:
                 import traceback
                 traceback.print_exc()
@@ -521,6 +529,11 @@ class Engine:
 
         t0 = time.time()
         session = body.get("_session") or "default"
+        # HTTP 线程发现客户端断开（Claude Code 里按 Esc）时置位。不停下的话
+        # 会白白生成到 max_tokens，后面的请求全得排队等着。
+        cancel = body.get("_cancel")
+        if cancel is not None and cancel.is_set():
+            raise Cancelled("客户端已断开")
         slot = self.pool.get(session, ids)
         cache, feed_ids, cached_n = slot.prepare(ids)
 
@@ -531,62 +544,89 @@ class Engine:
         step = 2048                                    # 分块，避免 prefill 内存峰值
         snapped_len = max(cached_n, stable) if stable else len(ids) - 1
         snapped_len = max(0, min(snapped_len, len(ids) - 1))
+        fed = cached_n          # cache 实际已算到的位置
+        snap = None
 
         def _prefill(seq: list[int]):
+            nonlocal fed
             for i in range(0, len(seq), step):
-                self.model(mx.array(seq[i:i + step])[None], cache=cache)
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled("客户端已断开")
+                chunk = seq[i:i + step]
+                self.model(mx.array(chunk)[None], cache=cache)
                 mx.eval([c.state for c in cache])
-
-        # 第一段：喂到快照点（这部分将被保留复用）
-        if snapped_len > cached_n:
-            _prefill(ids[cached_n:snapped_len])
-        snap = slot.capture(cache)
-
-        # 第二段：喂完本轮提问，留最后一个 token 启动生成
-        tail = ids[snapped_len:-1]
-        if tail:
-            _prefill(tail)
-        start_ids = ids[-1:]
+                fed += len(chunk)
 
         pieces: list[str] = []
         produced: list[int] = []
         finish = "end_turn"
 
-        sampler = self.sampler(body)
-        gen_kwargs: dict[str, Any] = {
-            "prompt": mx.array(start_ids),
-            "max_tokens": max_tokens,
-            "sampler": sampler,
-            "prompt_cache": cache,
-        }
-        # 开启推测解码需要主模型与草稿模型共用同一份 cache 结构，
-        # mlx-lm 内部会自行管理；这里只在草稿可用且配置打开时启用。
-        if self.draft_model is not None and self.cfg.speculative:
-            gen_kwargs["draft_model"] = self.draft_model
+        try:
+            # 第一段：喂到快照点（这部分将被保留复用）
+            if snapped_len > cached_n:
+                _prefill(ids[cached_n:snapped_len])
+            snap = slot.capture(cache)
 
-        # 流式下发：HTTP 线程传进来一个回调，这里边生成边把可安全下发的
-        # 正文交出去。切分交给 StreamSplitter——半截 <tool_call> 不能当正文发。
-        emit = body.get("_emit")
-        splitter = StreamSplitter(in_think=self.cfg.enable_thinking) if emit else None
+            # 第二段：喂完本轮提问，留最后一个 token 启动生成
+            tail = ids[snapped_len:-1]
+            if tail:
+                _prefill(tail)
+            start_ids = ids[-1:]
 
-        for resp in stream_generate(
-            self.model, self.tokenizer, **gen_kwargs
-        ):
-            pieces.append(resp.text)
-            if resp.token is not None:
-                produced.append(resp.token)
-            if resp.finish_reason == "length":
-                finish = "max_tokens"
+            sampler = self.sampler(body)
+            gen_kwargs: dict[str, Any] = {
+                "prompt": mx.array(start_ids),
+                "max_tokens": max_tokens,
+                "sampler": sampler,
+                "prompt_cache": cache,
+            }
+            # 开启推测解码需要主模型与草稿模型共用同一份 cache 结构，
+            # mlx-lm 内部会自行管理；这里只在草稿可用且配置打开时启用。
+            if self.draft_model is not None and self.cfg.speculative:
+                gen_kwargs["draft_model"] = self.draft_model
+
+            # 流式下发：HTTP 线程传进来一个回调，这里边生成边把可安全下发的
+            # 正文交出去。切分交给 StreamSplitter——半截 <tool_call> 不能当正文发。
+            emit = body.get("_emit")
+            splitter = StreamSplitter(in_think=self.cfg.enable_thinking) if emit else None
+
+            for resp in stream_generate(
+                self.model, self.tokenizer, **gen_kwargs
+            ):
+                if cancel is not None and cancel.is_set():
+                    break
+                pieces.append(resp.text)
+                if resp.token is not None:
+                    produced.append(resp.token)
+                if resp.finish_reason == "length":
+                    finish = "max_tokens"
+                if splitter is not None:
+                    d = splitter.feed(resp.text)
+                    if d:
+                        emit(d)
+            if cancel is not None and cancel.is_set():
+                raise Cancelled("客户端已断开")
             if splitter is not None:
-                d = splitter.feed(resp.text)
+                d = splitter.flush()
                 if d:
                     emit(d)
-        if splitter is not None:
-            d = splitter.flush()
-            if d:
-                emit(d)
-            # 告诉 HTTP 线程正文已流完，剩下的块（thinking / tool_use）走结尾
-            emit(None)
+                # 告诉 HTTP 线程正文已流完，剩下的块（thinking / tool_use）走结尾
+                emit(None)
+        except Cancelled:
+            # 停在一个与 token 序列一致的位置，重试时能接着用：
+            # 拍过快照就退回快照点，否则停在预填已算完的地方
+            if snap is not None:
+                slot.commit_prompt_only(ids[:snapped_len], snap)
+            else:
+                slot.commit_prompt_only(ids[:fed], None)
+            print(f"[取消] {session[:8]} 客户端已断开，停止推理"
+                  f"（预填 {fed}/{len(ids)}，已生成 {len(produced)}）", flush=True)
+            raise
+        except Exception:
+            # prepare() 已把整段 prompt 记进槽里，而 cache 只算了一部分；
+            # 留着它，后续以此为前缀的请求会接在残缺的状态上生成
+            slot.invalidate()
+            raise
 
         raw = "".join(pieces)
         # 退回快照点，并记录与之对应的 token 序列（不含本轮提问与回复），
@@ -703,6 +743,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"%X\r\n%s\r\n" % (len(chunk), chunk))
         self.wfile.flush()
 
+    def _client_gone(self) -> bool:
+        """客户端是否已断开。响应写完之前客户端不会再发数据，
+        所以连接变得可读只可能是对端关闭（读到 EOF 或被重置）。"""
+        try:
+            r, _, _ = select.select([self.connection], [], [], 0)
+            return bool(r) and not self.connection.recv(1, socket.MSG_PEEK)
+        except OSError:
+            return True
+
     # -- 路由 --
 
     def do_GET(self):
@@ -722,18 +771,19 @@ class Handler(BaseHTTPRequestHandler):
             ]})
         elif path == "/stats":
             s = ENGINE.stats.snapshot()
-            ps = ENGINE.pool.stats()
-            s["cached_tokens_in_cache"] = ps["cached_tokens_total"]
-            s["cache_hits"] = ps["hits"]
-            s["cache_misses"] = ps["misses"]
-            s["cache_slots"] = ps["slots"]
-            s["cache_max_slots"] = ps["max_slots"]
-            s["cache_base_tokens"] = ENGINE.pool.base_total()
-            s["cache_bases"] = len(ENGINE.pool.base_keys())
+            if ENGINE.pool:         # 待命时没有缓存池
+                ps = ENGINE.pool.stats()
+                s["cached_tokens_in_cache"] = ps["cached_tokens_total"]
+                s["cache_hits"] = ps["hits"]
+                s["cache_misses"] = ps["misses"]
+                s["cache_slots"] = ps["slots"]
+                s["cache_max_slots"] = ps["max_slots"]
+                s["cache_base_tokens"] = ENGINE.pool.base_total()
+                s["cache_bases"] = len(ENGINE.pool.base_keys())
+                s["cache_evictions"] = ps["evictions"]
+                s["sessions"] = ps["sessions"]
             s["speculative"] = bool(ENGINE.draft_model and ENGINE.cfg.speculative)
             s.update(ENGINE.memory.stats())
-            s["cache_evictions"] = ps["evictions"]
-            s["sessions"] = ps["sessions"]
             s["model"] = ENGINE.model_id
             s.update(memory_stats())
             self._json(s)
@@ -874,14 +924,25 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/cache/clear":
-            ENGINE.pool.clear()
+            if ENGINE.pool:
+                ENGINE.pool.clear()
             print("[缓存] 已清空", flush=True)
             self._json({"ok": True})
             return
 
         # dsh(DeepSeek Harness) 走 OpenAI 协议：POST {base}/chat/completions
         if path in ("/chat/completions", "/v1/chat/completions"):
-            self._openai(body)
+            try:
+                self._openai(body)
+            except BrokenPipeError:
+                pass
+            except Exception as e:
+                import traceback
+                traceback.print_exc()
+                try:
+                    self._json({"error": {"message": str(e), "type": "server_error"}}, 500)
+                except Exception:
+                    pass
             return
 
         if path != "/v1/messages":
@@ -942,6 +1003,8 @@ class Handler(BaseHTTPRequestHandler):
         holder: dict[str, Any] = {}
         deltas: "queue.Queue[str | None]" = queue.Queue()
         internal["_emit"] = deltas.put
+        cancel = threading.Event()
+        internal["_cancel"] = cancel
 
         def _run():
             try:
@@ -956,15 +1019,22 @@ class Handler(BaseHTTPRequestHandler):
 
         text_sent = False
         streamed = 0
+        idle = 0.0
         try:
             sse_json(chunker.head())
             while True:
                 try:
-                    d = deltas.get(timeout=5.0)
+                    d = deltas.get(timeout=0.5)
                 except queue.Empty:
                     if not th.is_alive():
                         break
-                    sse_raw(": keep-alive\n\n")
+                    # 预填阶段没有输出可写，断开只能靠主动探测
+                    if self._client_gone():
+                        raise BrokenPipeError
+                    idle += 0.5
+                    if idle >= 5.0:
+                        idle = 0.0
+                        sse_raw(": keep-alive\n\n")
                     continue
                 if d is None:
                     break
@@ -972,12 +1042,18 @@ class Handler(BaseHTTPRequestHandler):
                 text_sent = True
                 streamed += len(d)
         except (BrokenPipeError, OSError):
+            cancel.set()
             print(f"[流式] 客户端已断开（已发 {streamed} 字）", flush=True)
             return
 
         th.join()
         if holder.get("e"):
-            raise holder["e"]
+            # 响应头早已发出，不能再回 HTTP 500，在流里报错并正常收尾
+            print(f"[流式] 推理出错：{holder['e']}", flush=True)
+            sse_json({"error": {"message": str(holder["e"]), "type": "server_error"}})
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            return
 
         for c in chunker.tail(holder["r"], text_sent):
             sse_json(c)
@@ -1020,6 +1096,8 @@ class Handler(BaseHTTPRequestHandler):
         holder: dict[str, Any] = {}
         deltas: "queue.Queue[str | None]" = queue.Queue()
         body["_emit"] = deltas.put
+        cancel = threading.Event()
+        body["_cancel"] = cancel
 
         def _run():
             try:
@@ -1039,12 +1117,17 @@ class Handler(BaseHTTPRequestHandler):
         try:
             while True:
                 try:
-                    d = deltas.get(timeout=5.0)
+                    d = deltas.get(timeout=0.5)
                 except queue.Empty:
                     if not th.is_alive():
                         break
-                    waited += 5.0
-                    self._sse("ping", {"type": "ping"})
+                    # 预填阶段没有输出可写，断开只能靠主动探测
+                    if self._client_gone():
+                        raise BrokenPipeError
+                    waited += 0.5
+                    if waited >= 5.0:
+                        waited = 0.0
+                        self._sse("ping", {"type": "ping"})
                     continue
                 if d is None:
                     break
@@ -1060,12 +1143,19 @@ class Handler(BaseHTTPRequestHandler):
                 })
                 streamed += len(d)
         except (BrokenPipeError, OSError):
+            cancel.set()
             print(f"[流式] 客户端已断开（已发 {streamed} 字）", flush=True)
             return
 
         th.join()
         if holder.get("error"):
-            raise holder["error"]
+            # 响应头早已发出，不能再回 HTTP 500，按协议发 error 事件收尾
+            print(f"[流式] 推理出错：{holder['error']}", flush=True)
+            self._sse("error", {"type": "error",
+                                "error": {"type": "api_error", "message": str(holder["error"])}})
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            return
         result = holder["result"]
         blocks = result["content"]
 

@@ -11,7 +11,7 @@ from typing import Any
 
 class Stats:
     def __init__(self, window: int = 60, keep_contexts: int = 40,
-                 context_dir: Path | None = None):
+                 context_dir: Path | None = None, keep_files: int = 200):
         self.window = window                 # 滑动窗口秒数
         self.lock = threading.Lock()
         # 每个元素: (时间戳, 输入token, 输出token, 缓存命中token)
@@ -26,6 +26,7 @@ class Stats:
         self.keep_contexts = keep_contexts
         self.contexts: deque[dict[str, Any]] = deque(maxlen=keep_contexts)
         self.context_dir = context_dir
+        self.keep_files = keep_files         # 落盘的上下文文件最多留这么多个
         if context_dir:
             context_dir.mkdir(parents=True, exist_ok=True)
 
@@ -53,6 +54,10 @@ class Stats:
                 ts = time.strftime("%Y%m%d-%H%M%S", time.localtime(payload.get("time", time.time())))
                 f = self.context_dir / f"req-{ts}-{payload.get('id','x')[:8]}.json"
                 f.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+                # 每个文件都含完整 prompt（Claude Code 一次就几百 KB），不清理会一直涨。
+                # 文件名以时间戳开头，按名字排序即按时间排序。
+                for old in sorted(self.context_dir.glob("req-*.json"))[:-self.keep_files]:
+                    old.unlink(missing_ok=True)
             except Exception:
                 pass
 
