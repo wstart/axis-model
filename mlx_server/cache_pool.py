@@ -14,7 +14,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from cache_manager import PromptCacheManager
+from cache_manager import PromptCacheManager, common_prefix_len
 
 
 class CachePool:
@@ -30,11 +30,7 @@ class CachePool:
 
     @staticmethod
     def _common_len(a: list[int], b: list[int]) -> int:
-        n = min(len(a), len(b))
-        i = 0
-        while i < n and a[i] == b[i]:
-            i += 1
-        return i
+        return common_prefix_len(a, b)
 
     def get(self, key: str, prompt_tokens: list[int] | None = None) -> PromptCacheManager:
         """按内容挑槽，不按会话 id。

@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import queue
+import re
 import select
 import signal
 import socket
@@ -44,7 +45,7 @@ from mlx_lm import load
 from mlx_lm.generate import stream_generate
 from mlx_lm.sample_utils import make_sampler
 
-from cache_manager import PromptCacheManager
+from cache_manager import PromptCacheManager, common_prefix_len
 from cache_pool import CachePool
 from reply_memory import ReplyMemory
 import openai_compat
@@ -236,6 +237,7 @@ class Engine:
         self.pool: CachePool | None = None
         self._warmup_state: dict[str, Any] | None = None
         self.memory = ReplyMemory()
+        self._segments: tuple | None = None     # _encode 的分段缓存，随 tokenizer 走
 
         self._queue: "queue.Queue[dict[str, Any]]" = queue.Queue()
         self._ready = threading.Event()
@@ -370,6 +372,7 @@ class Engine:
         self._load_error = None      # 换上来的模型能用了，别再挂着启动时的旧错误
         self.pool = CachePool(self.model, max_slots=16)
         self.memory = ReplyMemory()
+        self._segments = None
         self.stats = Stats(context_dir=self.stats.context_dir)
         print(f"[切换] {old_id} → {self.model_id}，耗时 {time.time() - t:.1f}s", flush=True)
         return f"已切换到 {self.model_id}（{time.time() - t:.1f}s）；缓存已清空，首次请求需重建"
@@ -472,6 +475,40 @@ class Engine:
 
     # ---- prompt 构造 ----
 
+    def _template(self, msgs: list[dict[str, str]], **kwargs: Any) -> list[int]:
+        return self._encode(self.tokenizer.apply_chat_template(msgs, tokenize=False, **kwargs))
+
+    def _encode(self, text: str) -> list[int]:
+        """按特殊 token 切段分别编码，并缓存每段的结果。
+
+        特殊 token 是分词的硬边界：HF 先把它们切出来，其余各段独立分词，
+        所以分段编码与整段编码结果相同。系统提示、工具定义、历史消息每次都一样，
+        缓存后每个请求只需编码新增的几段（3 万 token 整段编码约 20ms，每请求两次）。
+        特殊 token 带吞空白之类标志时这个前提不成立，退回整段编码。
+        """
+        if self._segments is None:
+            added = getattr(self.tokenizer, "added_tokens_decoder", None) or {}
+            plain = added and all(not (t.lstrip or t.rstrip or t.single_word or t.normalized)
+                                  for t in added.values())
+            rx = re.compile("(" + "|".join(re.escape(t.content) for t in sorted(
+                added.values(), key=lambda t: -len(t.content))) + ")") if plain else None
+            self._segments = (rx, {t.content: i for i, t in added.items()}, {})
+        rx, special, cache = self._segments
+        if rx is None:
+            return list(self.tokenizer.encode(text, add_special_tokens=False))
+        out: list[int] = []
+        for i, piece in enumerate(rx.split(text)):
+            if i % 2:                       # split 的捕获组：特殊 token 本身
+                out.append(special[piece])
+            elif piece:
+                ids = cache.get(piece)
+                if ids is None:
+                    if len(cache) >= 4096:
+                        cache.clear()
+                    ids = cache[piece] = self.tokenizer.encode(piece, add_special_tokens=False)
+                out.extend(ids)
+        return out
+
     def render(self, body: dict[str, Any]) -> tuple[str, list[int]]:
         msgs = to_chat_messages(body, self.memory)
         tools = to_template_tools(body.get("tools"))
@@ -482,18 +519,15 @@ class Engine:
             # Qwen3 系列模板认这个开关，关掉后不再生成 <think> 段
             kwargs["enable_thinking"] = False
         try:
-            ids = self.tokenizer.apply_chat_template(msgs, **kwargs)
+            ids = self._template(msgs, **kwargs)
         except Exception as e:
             # 模板不接受 tools / enable_thinking 时逐级退化
             print(f"[警告] 模板渲染失败({e})，回退简化模式", flush=True)
             try:
-                ids = self.tokenizer.apply_chat_template(
+                ids = self._template(
                     msgs, add_generation_prompt=True, **({"tools": tools} if tools else {}))
             except Exception:
-                ids = self.tokenizer.apply_chat_template(msgs, add_generation_prompt=True)
-        if isinstance(ids, str):
-            ids = self.tokenizer.encode(ids)
-        ids = list(ids)
+                ids = self._template(msgs, add_generation_prompt=True)
         text = self.tokenizer.decode(ids)
 
         # 算出「稳定前缀」的长度：去掉最后一条 user 消息之后的部分。
@@ -509,14 +543,8 @@ class Engine:
             try:
                 probe = list(msgs)
                 probe[last_user] = {"role": "user", "content": "PROBE"}
-                alt = self.tokenizer.apply_chat_template(probe, **kwargs)
-                if isinstance(alt, str):
-                    alt = self.tokenizer.encode(alt)
-                alt = list(alt)
-                n = 0
-                while n < min(len(ids), len(alt)) and ids[n] == alt[n]:
-                    n += 1
-                stable = n
+                alt = self._template(probe, **kwargs)
+                stable = common_prefix_len(ids, alt)
             except Exception:
                 stable = 0
         return text, ids, stable

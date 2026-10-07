@@ -21,6 +21,18 @@ from mlx_lm.models.cache import (
 )
 
 
+def common_prefix_len(a: list[int], b: list[int]) -> int:
+    """最长公共前缀长度。先按块做切片比较（在 C 层完成），只在出现分歧的那一块里
+    逐个找。3 万 token 逐个比较要几毫秒，而每个请求要对每个槽各比一遍。"""
+    n = min(len(a), len(b))
+    i, step = 0, 1024
+    while i < n and a[i:i + step] == b[i:i + step]:
+        i += step
+    while i < n and a[i] == b[i]:
+        i += 1
+    return min(i, n)
+
+
 class PromptCacheManager:
     """单模型的前缀缓存。推理本身是串行的，这里同样用一把锁保护。"""
 
@@ -62,11 +74,7 @@ class PromptCacheManager:
 
     @staticmethod
     def _common_prefix(a: list[int], b: list[int]) -> int:
-        n = min(len(a), len(b))
-        i = 0
-        while i < n and a[i] == b[i]:
-            i += 1
-        return i
+        return common_prefix_len(a, b)
 
     def prepare(self, prompt_tokens: list[int]) -> tuple[list, list[int], int]:
         """为这次请求准备好 cache。
