@@ -1,0 +1,194 @@
+{
+ "a1": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-a/src/config.py"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "t1": [
+  [
+   "text",
+   "{\n  \"isNewTopic\": true,\n  \"title\": \"config.py\"\n}"
+  ],
+  [
+   "stop",
+   "end_turn"
+  ]
+ ],
+ "a2": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-a/src/config.py",
+    "offset": 0,
+    "limit": 100
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "a3": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-a/src/config.py",
+    "limit": 100,
+    "offset": 100
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "a4": [
+  [
+   "text",
+   "The `config.py` file implements a configuration file parser that supports RFC 822-style configuration with sections, named options, and inline comments, along with utility functions for file copying and archiving.\n\n"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ],
+ "a5": [
+  [
+   "tool_use",
+   "LS",
+   {
+    "path": "/work/project-a"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "b1": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-b/README.md"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "t2": [
+  [
+   "text",
+   "{\n  \"isNewTopic\": true,\n  \"title\": \"read README.md\"\n}"
+  ],
+  [
+   "stop",
+   "end_turn"
+  ]
+ ],
+ "b2": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-b/README.md"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "a6": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-a/CLAUDE.md"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "d1": [
+  [
+   "text",
+   ""
+  ],
+  [
+   "calls",
+   [
+    [
+     "Grep",
+     {
+      "path": "email.py",
+      "pattern": "cache"
+     }
+    ]
+   ]
+  ],
+  [
+   "stop",
+   "tool_calls"
+  ]
+ ],
+ "d2": [
+  [
+   "text",
+   ""
+  ],
+  [
+   "calls",
+   [
+    [
+     "Grep",
+     {
+      "path": "email.py",
+      "pattern": "cache"
+     }
+    ]
+   ]
+  ],
+  [
+   "stop",
+   "tool_calls"
+  ]
+ ],
+ "a7": [
+  [
+   "text",
+   "The **Read** and **Grep** tools are both used for text processing and searching, but they serve different purposes:\n\n## **Read Tool**\n- **Purpose**: Read and display text content\n- **Function**: Reads a"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ],
+ "a8": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "ls -la /work/project-a"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ]
+}
