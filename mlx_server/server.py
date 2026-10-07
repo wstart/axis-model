@@ -151,6 +151,18 @@ def discover_models(roots: list[str]) -> list[dict[str, Any]]:
     return found
 
 
+def reuse_detokenizer(tokenizer: Any) -> None:
+    """stream_generate 每次都新建 detokenizer，BPE 版要把整个词表读两遍
+    （0.8B 上每请求约 0.1 秒）。改为只建一次、每次取用时 reset。
+    只有工作线程会用它，没有并发问题。"""
+    detok = tokenizer.detokenizer
+
+    def _get(_tok):
+        detok.reset()
+        return detok
+    tokenizer._detokenizer_class = _get
+
+
 # ---------------- 可调参数 ----------------
 
 class Config:
@@ -247,6 +259,7 @@ class Engine:
                 print(f"[启动] 加载模型 {self.model_path}", flush=True)
                 t = time.time()
                 self.model, self.tokenizer = load(self.model_path)
+                reuse_detokenizer(self.tokenizer)
                 self.pool = CachePool(self.model, max_slots=16)
                 self.loaded_at = time.time()
                 print(f"[启动] 加载完成，耗时 {self.loaded_at - t:.1f}s", flush=True)
@@ -348,6 +361,7 @@ class Engine:
 
         try:
             self.model, self.tokenizer = load(str(p))
+            reuse_detokenizer(self.tokenizer)
         except Exception as e:
             return f"加载失败：{e}"
 
