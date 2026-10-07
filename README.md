@@ -54,7 +54,8 @@ prefill 到稳定前缀处拍快照，生成结束后恢复，让缓存始终停
   服务就绪、停止、意外中断时发系统通知，不用盯着菜单栏
 - 装进 `/Applications`，首次启动自动加入登录项（面板里可关）
 - TPM/RPM、缓存命中率、槽位占用、内存实时显示
-- 粘贴 hf-mirror 模型链接即可下载（aria2c 多线程，支持断点续传）
+- 粘贴 hf-mirror / ModelScope 模型链接即可下载（aria2c 多线程，支持断点续传；
+  大文件自动走 ModelScope 国内 CDN，见「下载器」）
 - 请求上下文查看器、运行日志
 
 ## 安装
@@ -174,10 +175,16 @@ POST /cache/save           前缀缓存存盘
 
 ## 下载器
 
-`mlx_server/hfgrab.py` 与 [wstart/hfgrab](https://github.com/wstart/hfgrab)
-逐字节相同，请勿在本仓库单独改动，要改去上游改完再同步过来。服务端的
-`hub.py` 只做封装：仓库标识解析、体积查询、落盘量统计都直接 `import hfgrab`
-复用，下载本身以子进程跑 hfgrab（便于随时终止，卡死自愈也由它负责）。
+`mlx_server/hfgrab.py` 源自 [wstart/hfgrab](https://github.com/wstart/hfgrab)，
+以本仓库的版本为准。服务端的 `hub.py` 只做封装：仓库标识解析、体积查询、
+落盘量统计都直接 `import hfgrab` 复用，下载本身以子进程跑 hfgrab（便于随时
+终止，卡死自愈也由它负责）。
+
+下载源：HuggingFace 已把文件迁到 Xet 存储，hf-mirror 对大文件只转发到美国
+CDN、并不承载，国内直连不通、走代理也慢。所以每个大文件先查 ModelScope 上的
+同名仓库，sha256 与 HuggingFace 一致就从 ModelScope 国内 CDN 下，其余（没有
+sha256 可核对的小文件、ModelScope 上没有或对不上的）照旧走 hf-mirror。
+HuggingFace 元数据查不到（如未开代理）时，整仓按 ModelScope 的文件清单下载。
 
 ## 许可
 

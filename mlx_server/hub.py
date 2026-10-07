@@ -1,6 +1,8 @@
 """HuggingFace 模型搜索与下载，一律先走 hf-mirror。
 
-下载：镜像真正承载，配 aria2c 多线程。直连在这里最容易被限速卡死
+下载：aria2c 多线程。大文件优先走 ModelScope 国内 CDN（sha256 与 HuggingFace
+核对一致才用）：HuggingFace 已改用 Xet 存储，hf-mirror 对这类文件只转发到
+美国 CDN，并不承载。其余文件走镜像。直连在这里最容易被限速卡死
 （实测卡在 8.4 GB 不动、连接归零、进程还活着却一个字节不下）。
 
 搜索：镜像目前对 /api/* 只回 308 重定向到官方（实测 location 指向
@@ -8,7 +10,7 @@ huggingface.co），所以跟随重定向后终点仍是官方。仍然先请求
 将来镜像若开始承载 API，无需改代码即可受益；镜像不可达时再回退直连。
 
 这一层只做「服务端封装」：API 请求、仓库标识解析、体积统计都直接复用
-同目录的 hfgrab（与 github.com/wstart/hfgrab 保持逐字节一致，便于同步），
+同目录的 hfgrab（源自 github.com/wstart/hfgrab，以本仓库的版本为准），
 下载本身以子进程方式跑 hfgrab，方便随时终止。
 """
 
@@ -78,6 +80,9 @@ def parse_repo_ref(text: str) -> tuple[str, str]:
     if not t:
         return "", ""
     t = re.sub(r"^https?://", "", t)
+    if re.match(r"^(www\.)?modelscope\.cn/", t):
+        # ModelScope 页面链接（…/models/owner/name/files 之类）只取仓库，不支持子目录
+        return hfgrab.parse_repo_id(t), ""
     t = re.sub(r"^(hf-mirror\.com|huggingface\.co|hf\.co)/", "", t)
     t = re.split(r"[?#]", t)[0].strip("/")
 
@@ -129,7 +134,12 @@ def repo_info(repo_id: str, subdir: str = "") -> dict[str, Any]:
     try:
         info = hfgrab.repo_info(repo_id)
     except Exception as e:  # noqa: BLE001
-        return {"error": str(e)}
+        # 没代理时 HuggingFace 接口查不到；ModelScope 上有同名仓库就用它的清单，
+        # 下载时 hfgrab 也会这样退回
+        ms = hfgrab.modelscope_files(repo_id)
+        if not ms:
+            return {"error": str(e)}
+        info = {"files": [{"path": p, "size": m["size"]} for p, m in ms.items()], "downloads": 0}
     all_names = [f["path"] for f in info["files"]]
     files = info["files"]
     names = all_names

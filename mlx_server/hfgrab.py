@@ -6,6 +6,11 @@ CPU 也有占用，但连接已经归零、一个字节都不再落盘。只看�
 当成正常，眼睁睁等几小时。
 
 这里以「目录体积是否增长」判断存活，停滞超过阈值就自动重启续传。
+
+大文件优先从 ModelScope 下：HuggingFace 已把文件迁到 Xet 存储，hf-mirror 对
+这类文件只转发到美国的 CDN、并不缓存，国内直连不通、走代理也很慢。ModelScope
+有国内 CDN，同名仓库的文件只要 sha256 与 HuggingFace 一致就从那里下，其余
+（小文件、ModelScope 上没有或对不上的）照旧走镜像。
 """
 
 from __future__ import annotations
@@ -27,6 +32,7 @@ __version__ = "1.0.0"
 
 MIRROR = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com").rstrip("/")
 OFFICIAL = "https://huggingface.co"
+MODELSCOPE = "https://modelscope.cn"
 
 C = {"r": "\033[0;31m", "g": "\033[0;32m", "y": "\033[1;33m",
      "b": "\033[0;34m", "d": "\033[2m", "B": "\033[1m", "_": "\033[0m"}
@@ -53,7 +59,7 @@ def parse_repo_id(text: str) -> str:
     if not t:
         return ""
     t = re.sub(r"^https?://", "", t)
-    t = re.sub(r"^(hf-mirror\.com|huggingface\.co|hf\.co)/", "", t)
+    t = re.sub(r"^(hf-mirror\.com|huggingface\.co|hf\.co|(www\.)?modelscope\.cn)/", "", t)
     t = re.split(r"[?#]", t)[0]
     t = re.sub(r"^(models|datasets)/", "", t)
     t = re.sub(r"/(tree|blob|resolve|commits?|discussions|settings)(/.*)?$", "", t)
@@ -80,7 +86,9 @@ def repo_info(repo: str, is_dataset: bool = False) -> dict[str, Any]:
     kind = "datasets" if is_dataset else "models"
     d = api_get(f"/api/{kind}/{urllib.parse.quote(repo)}?blobs=true")
     files = [
-        {"path": s["rfilename"], "size": s.get("size") or 0}
+        # sha256 只有 LFS 大文件才有，用来核对 ModelScope 上的副本
+        {"path": s["rfilename"], "size": s.get("size") or 0,
+         "sha256": (s.get("lfs") or {}).get("sha256")}
         for s in d.get("siblings", [])
         if not s["rfilename"].endswith("/")
     ]
@@ -91,6 +99,38 @@ def repo_info(repo: str, is_dataset: bool = False) -> dict[str, Any]:
         "downloads": d.get("downloads", 0),
         "sha": d.get("sha", "main"),
     }
+
+
+def modelscope_files(repo: str) -> dict[str, dict[str, Any]] | None:
+    """ModelScope 上同名仓库的文件清单 {路径: {size, sha256}}；没有这个仓库或查不到时为 None。"""
+    url = (f"{MODELSCOPE}/api/v1/models/{urllib.parse.quote(repo)}/repo/files"
+           f"?Revision=master&Recursive=true")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": f"hfgrab/{__version__}"})
+        with urllib.request.urlopen(req, timeout=25) as r:
+            d = json.loads(r.read())
+    except Exception:  # noqa: BLE001
+        return None
+    if d.get("Code") != 200:
+        return None
+    return {f["Path"]: {"size": f.get("Size") or 0, "sha256": f.get("Sha256")}
+            for f in (d.get("Data") or {}).get("Files") or [] if f.get("Type") == "blob"}
+
+
+def modelscope_url(repo: str, path: str) -> str:
+    return f"{MODELSCOPE}/models/{repo}/resolve/master/{urllib.parse.quote(path)}"
+
+
+def use_modelscope(repo: str, files: list[dict], ms: dict[str, dict] | None) -> int:
+    """sha256 与大小都和 HuggingFace 一致的文件改从 ModelScope 下，返回改了几个。
+    没有 sha256 的小文件无从核对，不换源。"""
+    n = 0
+    for f in files:
+        m = (ms or {}).get(f["path"])
+        if m and f.get("sha256") and m["sha256"] == f["sha256"] and m["size"] == f["size"]:
+            f["url"] = modelscope_url(repo, f["path"])
+            n += 1
+    return n
 
 
 # ---------------- 下载 ----------------
@@ -134,7 +174,7 @@ def build_aria_input(repo: str, files: list[dict], dest: Path,
         out = dest / f.get("local", rel)
         if out.exists() and f["size"] and out.stat().st_size == f["size"]:
             continue                                   # 已完整，跳过
-        url = f"{MIRROR}/{kind}{repo}/resolve/{revision}/{urllib.parse.quote(rel)}"
+        url = f.get("url") or f"{MIRROR}/{kind}{repo}/resolve/{revision}/{urllib.parse.quote(rel)}"
         lines.append(url)
         lines.append(f"  dir={out.parent}")
         lines.append(f"  out={out.name}")
@@ -177,11 +217,22 @@ def download(repo: str, dest_root: Path, *, threads: int, jobs: int,
              is_dataset: bool, token: str | None, stall_limit: int,
              max_restarts: int, subdir: str = "") -> int:
     say(f"查询 {repo}")
+    ms = None if is_dataset else modelscope_files(repo)
+    checked = True                  # ModelScope 的文件是否与 HuggingFace 核对过
     try:
         info = repo_info(repo, is_dataset)
     except Exception as e:  # noqa: BLE001
-        die(f"查询失败：{e}")
-        return 1
+        if not ms:
+            die(f"查询失败：{e}")
+            return 1
+        # HuggingFace 元数据要经官方站点（镜像对 /api 只做跳转），没代理时查不到。
+        # ModelScope 上有同名仓库就整仓从那里下，只是没法交叉核对了
+        warn(f"HuggingFace 查询失败（{e}），改用 ModelScope 的文件清单")
+        checked = False
+        info = {"id": repo, "downloads": 0, "sha": "master",
+                "files": [{"path": p, "size": m["size"], "sha256": m["sha256"],
+                           "url": modelscope_url(repo, p)} for p, m in ms.items()]}
+        info["total"] = sum(f["size"] for f in info["files"])
 
     if not info["files"]:
         die("仓库里没有文件")
@@ -201,6 +252,11 @@ def download(repo: str, dest_root: Path, *, threads: int, jobs: int,
     ok(f"{len(info['files'])} 个文件，共 {human(info['total'])}"
        + (f"，下载量 {info['downloads']:,}" if info["downloads"] else "")
        + (f"（仅 {subdir}/）" if subdir else ""))
+    use_modelscope(repo, info["files"], ms)
+    via_ms = [f for f in info["files"] if f.get("url")]
+    if via_ms:
+        ok(f"其中 {len(via_ms)} 个文件（{human(sum(f['size'] for f in via_ms))}）走 ModelScope 国内 CDN"
+           + ("，sha256 与 HuggingFace 一致" if checked else "（未与 HuggingFace 核对）"))
 
     name = repo.split("/")[-1] + (f"-{subdir.strip('/').replace('/', '-')}" if subdir else "")
     dest = dest_root / name
