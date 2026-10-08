@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import inspect
 import json
 import socket
@@ -66,6 +67,21 @@ def test_disconnect_during_prefill_frees_worker(live_server):
     time.sleep(1.0)
     s.close()
     assert _quick(live_server) < 4.0
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/chat/completions"])
+def test_nonstream_client_timeout_frees_worker(live_server, path):
+    """非流式请求没有输出可写，客户端超时放弃后服务若不知道，会一直生成到 max_tokens，
+    后面的请求全得排队；客户端再重试，同一个活就叠着做好几遍。"""
+    c = http.client.HTTPConnection("127.0.0.1", live_server, timeout=1.5)
+    c.request("POST", path, body=json.dumps({
+        "max_tokens": 3000, "temperature": 0,
+        "messages": [{"role": "user", "content": LONG_GEN}]}),
+        headers={"Content-Type": "application/json"})
+    with pytest.raises(TimeoutError):
+        c.getresponse()
+    c.close()
+    assert _quick(live_server) < 5.0
 
 
 def test_retry_after_disconnect_reuses_cache_and_matches(live_server, engine):

@@ -801,6 +801,33 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             return True
 
+    def _submit_watching(self, body: dict[str, Any]) -> dict[str, Any]:
+        """非流式请求：边等结果边探测断开。客户端超时放弃后若照常生成到
+        max_tokens，后面的请求全得排队，客户端重试时同一个活还会叠着做。"""
+        holder: dict[str, Any] = {}
+        cancel = threading.Event()
+        body["_cancel"] = cancel
+
+        def _run():
+            try:
+                holder["r"] = ENGINE.submit(body)
+            except Exception as e:      # noqa: BLE001
+                holder["e"] = e
+
+        th = threading.Thread(target=_run, daemon=True)
+        th.start()
+        while th.is_alive():
+            th.join(0.5)
+            if th.is_alive() and self._client_gone():
+                cancel.set()
+                # 连接已死，别再在上面读下一个请求（否则日志里多一段 ConnectionResetError）
+                self.close_connection = True
+                print("[非流式] 客户端已断开", flush=True)
+                raise BrokenPipeError
+        if "e" in holder:
+            raise holder["e"]
+        return holder["r"]
+
     # -- 路由 --
 
     def do_GET(self):
@@ -1006,7 +1033,7 @@ class Handler(BaseHTTPRequestHandler):
             if body.get("stream"):
                 self._stream(body)
             else:
-                self._json(self._strip(ENGINE.submit(body)))
+                self._json(self._strip(self._submit_watching(body)))
         except BrokenPipeError:
             pass
         except Exception as e:
@@ -1027,7 +1054,7 @@ class Handler(BaseHTTPRequestHandler):
 
         want_stream = bool(body.get("stream"))
         if not want_stream:
-            result = ENGINE.submit(internal)
+            result = self._submit_watching(internal)
             self._json(openai_compat.to_completion(result, model))
             return
 
