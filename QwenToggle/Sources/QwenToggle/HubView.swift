@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// 模型库：粘贴 hf-mirror / HuggingFace 的模型链接直接下载。
+/// 模型库：粘贴 hf-mirror / HuggingFace / ModelScope 的模型链接直接下载。
 ///
 /// 不做站内搜索——hf-mirror 对 /api/* 只回 308 重定向、并不真正承载查询，
 /// 与其做个绕回官方的半吊子搜索，不如让用户在镜像站上搜好了把链接贴过来。
@@ -43,7 +43,7 @@ struct HubView: View {
         VStack(alignment: .leading, spacing: 9) {
             Label("下载模型", systemImage: "arrow.down.circle")
                 .font(.system(size: 13, weight: .semibold))
-            Text("输入模型名或粘贴 hf-mirror 链接，回车直接开始下载")
+            Text("输入模型名或粘贴 hf-mirror / ModelScope 链接，回车直接开始下载")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
 
             HStack(spacing: 8) {
@@ -161,7 +161,8 @@ struct HubView: View {
             选量化档位：内存 64GB 以上选 8bit，代码任务质量明显好于 4bit；\
             MoE 架构（名字里带 A3B）比同尺寸 dense 快数倍。
 
-            下载走 hf-mirror + aria2c 多线程，关闭窗口不影响后台继续下载。
+            下载优先走 ModelScope 国内 CDN（只用 sha256 与 HuggingFace 一致的文件），\
+            其余走 hf-mirror，aria2c 多线程；关闭窗口不影响后台继续下载。
             """)
             .font(.system(size: 10.5))
             .foregroundStyle(.tertiary)

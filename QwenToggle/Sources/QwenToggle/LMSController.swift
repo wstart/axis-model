@@ -2,14 +2,8 @@ import Foundation
 import Darwin
 import SwiftUI
 
-/// 目标模型与自建服务的配置。换模型只需改这里。
+/// 自建服务的配置。
 enum Target {
-    static let modelKey = "qwen3.8-27b-oq4"
-    static let identifier = "qwen36"
-    static let displayName = "Qwen3.6 35B-A3B (MLX 8bit)"
-    /// 加载参数：MLX 的 KV cache 动态分配，不必限制上下文
-    static let loadArgs = ["--gpu", "max", "--parallel", "4"]
-
     // 自建 MLX 服务。应用装在 /Applications 后不知道仓库在哪，
     // 服务代码目录、模型目录、解释器由 install.sh 写进 defaults（域 local.axismodel）。
     private static let d = UserDefaults.standard
@@ -31,6 +25,19 @@ struct CmdResult: Sendable {
     var ok: Bool { code == 0 }
 }
 
+/// LM Studio 里的一个模型，取自 lms ls / ps 的 --json 输出
+struct LMSModel: Identifiable, Sendable, Equatable {
+    let key: String          // modelKey，加载用
+    let name: String         // displayName
+    let sizeGB: Double
+    // 以下只有已加载的模型才有
+    let identifier: String   // API 里的模型名，卸载用；由 LM Studio 分配
+    let status: String       // IDLE / GENERATING / PROCESSINGPROMPT
+    let context: Int
+    var id: String { identifier.isEmpty ? key : identifier }
+    var sizeText: String { String(format: "%.1fGB", sizeGB) }
+}
+
 /// 一个正连着推理端口的客户端
 struct ClientInfo: Identifiable, Sendable, Equatable {
     let id: Int32          // pid
@@ -43,10 +50,9 @@ struct ClientInfo: Identifiable, Sendable, Equatable {
 final class LMSController: ObservableObject {
 
     @Published var serverOn = false
-    @Published var modelLoaded = false
-    @Published var modelStatus = ""       // IDLE / GENERATING / PROCESSINGPROMPT
-    @Published var modelSize = ""
-    @Published var contextLen = ""
+    @Published var loaded: [LMSModel] = []      // lms ps
+    @Published var available: [LMSModel] = []   // lms ls：LM Studio 里有什么就列什么
+    @Published var modelStatus = ""       // 任一模型在忙就算忙：IDLE / GENERATING / PROCESSINGPROMPT
     @Published var busy = false
     @Published var busyLabel = ""
     @Published var lastError: String?
@@ -55,11 +61,13 @@ final class LMSController: ObservableObject {
     @Published var reachable = false      // API 端点是否可用
     @Published var clients: [ClientInfo] = []   // 谁在连推理端口
 
+    var modelLoaded: Bool { !loaded.isEmpty }
+
     let log = LogStore.shared
     private var timer: Timer?
     /// 用于检测变化、只在变化时记日志
     private var lastServerOn: Bool?
-    private var lastLoaded: Bool?
+    private var lastLoaded: [String]?
     private var lastStatus = ""
     private var opStart: Date?
 
@@ -77,8 +85,9 @@ final class LMSController: ObservableObject {
         guard !started else { return }   // MenuBarExtra 的 onAppear 会重复触发
         started = true
         totalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
-        log.log(.info, "应用启动", detail: "lms: \(Self.lmsPath)\n目标模型: \(Target.modelKey) → \(Target.identifier)")
+        log.log(.info, "应用启动", detail: "lms: \(Self.lmsPath)")
         refresh()
+        refreshAvailable()
         // Swift 5.9 严格并发下，闭包内不能再捕获 weak var 送进并发上下文，
         // 先在同步作用域取出强引用再用。
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
@@ -100,13 +109,21 @@ final class LMSController: ObservableObject {
 
         Task.detached(priority: .utility) {
             let status = Self.run(["status"])
-            let ps = Self.run(["ps"])
+            let ps = Self.run(["ps", "--json"])
             let info = Self.parse(status: status.output, ps: ps.output)
             let clients = Self.detectClients()
             await MainActor.run { [weak self] in
                 guard let self, !self.busy else { return }
                 self.applyState(info, clients: clients)
             }
+        }
+    }
+
+    /// 可加载的模型很少变，不跟着 3 秒轮询跑：启动时取一次，菜单里可手动刷新
+    func refreshAvailable() {
+        Task.detached(priority: .utility) {
+            let models = Self.models(Self.run(["ls", "--json"]).output)
+            await MainActor.run { [weak self] in self?.available = models }
         }
     }
 
@@ -122,27 +139,35 @@ final class LMSController: ObservableObject {
             lastServerOn = info.serverOn
         }
 
-        if lastLoaded != info.loaded {
-            if lastLoaded != nil {
-                log.log(info.loaded ? .success : .info,
-                        info.loaded ? "模型已加载：\(Target.identifier) (\(info.size))"
-                                    : "模型已卸载：\(Target.identifier)")
-            } else if info.loaded {
-                log.log(.info, "模型在线：\(Target.identifier) (\(info.size))")
+        let ids = info.loaded.map(\.id)
+        if lastLoaded != ids {
+            if let old = lastLoaded {
+                for m in info.loaded where !old.contains(m.id) {
+                    log.log(.success, "模型已加载：\(m.name) (\(m.sizeText))")
+                }
+                for id in old where !ids.contains(id) {
+                    log.log(.info, "模型已卸载：\(id)")
+                }
+            } else {
+                for m in info.loaded {
+                    log.log(.info, "模型在线：\(m.name) (\(m.sizeText))")
+                }
             }
-            lastLoaded = info.loaded
+            lastLoaded = ids
         }
 
-        if info.loaded, lastStatus != info.status, !info.status.isEmpty {
+        let status = info.loaded.map(\.status).first { $0 != "IDLE" }
+            ?? (info.loaded.isEmpty ? "" : "IDLE")
+        if !info.loaded.isEmpty, lastStatus != status, !status.isEmpty {
             let label: String
-            switch info.status {
+            switch status {
             case "GENERATING":        label = "开始生成"
             case "PROCESSINGPROMPT":  label = "开始处理提示（prefill）"
             case "IDLE":              label = "回到空闲"
-            default:                  label = "状态：\(info.status)"
+            default:                  label = "状态：\(status)"
             }
             log.log(.info, label)
-            lastStatus = info.status
+            lastStatus = status
         }
 
         // 客户端接入/断开
@@ -159,27 +184,29 @@ final class LMSController: ObservableObject {
         }
 
         serverOn = info.serverOn
-        modelLoaded = info.loaded
-        modelStatus = info.status
-        modelSize = info.size
-        contextLen = info.context
+        loaded = info.loaded
+        modelStatus = status
         reachable = info.serverOn
     }
 
     // MARK: - 操作
 
-    func toggleModel() {
-        let shouldLoad = !modelLoaded
+    /// 加载参数和 API 里的模型名都交给 LM Studio：用户在它界面里给模型设的默认值照常生效
+    func load(_ m: LMSModel) {
+        perform(["load", m.key, "-y"], verb: "加载")
+    }
+
+    func unload(_ m: LMSModel) {
+        perform(["unload", m.id], verb: "卸载")
+    }
+
+    private func perform(_ args: [String], verb: String) {
         busy = true
-        busyLabel = shouldLoad ? "加载中…" : "卸载中…"
+        busyLabel = "\(verb)中…"
         lastError = nil
         opStart = Date()
 
-        // 必须是 let：var 被并发闭包捕获在 Swift 5.9 下是错误
-        let args: [String] = shouldLoad
-            ? ["load", Target.modelKey] + Target.loadArgs + ["--identifier", Target.identifier, "-y"]
-            : ["unload", Target.identifier]
-        log.log(.info, shouldLoad ? "开始加载模型…" : "开始卸载模型…",
+        log.log(.info, "开始\(verb)模型…",
                 detail: "lms " + args.joined(separator: " "))
 
         Task.detached(priority: .userInitiated) {
@@ -191,14 +218,13 @@ final class LMSController: ObservableObject {
                 self.busyLabel = ""
                 if r.ok {
                     self.log.log(.success,
-                                 String(format: "%@完成，耗时 %.1f 秒",
-                                        shouldLoad ? "加载" : "卸载", secs),
+                                 String(format: "%@完成，耗时 %.1f 秒", verb, secs),
                                  detail: Self.trimOutput(r.output))
                 } else {
                     let msg = Self.firstMeaningfulLine(r.output)
                     self.lastError = msg
                     self.log.log(.error,
-                                 "\(shouldLoad ? "加载" : "卸载")失败：\(msg)",
+                                 "\(verb)失败：\(msg)",
                                  detail: Self.trimOutput(r.output))
                 }
                 self.refresh()
@@ -297,10 +323,7 @@ final class LMSController: ObservableObject {
 
     struct Parsed: Sendable {
         var serverOn = false
-        var loaded = false
-        var status = ""
-        var size = ""
-        var context = ""
+        var loaded: [LMSModel] = []
     }
 
     nonisolated static func parse(status: String, ps: String) -> Parsed {
@@ -309,18 +332,24 @@ final class LMSController: ObservableObject {
         if let line = status.split(separator: "\n").first(where: { $0.contains("Server:") }) {
             r.serverOn = line.uppercased().contains("ON")
         }
-        // ps 行：IDENTIFIER MODEL STATUS SIZE CONTEXT PARALLEL DEVICE TTL
-        for line in ps.split(separator: "\n") {
-            let cols = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
-                .map(String.init).filter { !$0.isEmpty }
-            guard cols.count >= 5, cols[0] == Target.identifier else { continue }
-            r.loaded = true
-            r.status = cols[2]
-            r.size = cols.count > 4 ? "\(cols[3]) \(cols[4])" : ""   // "16.68 GB"
-            if cols.count > 5 { r.context = cols[5] }
-            break
-        }
+        r.loaded = models(ps)
         return r
+    }
+
+    /// lms ls / ps 的 --json 输出。没装 LM Studio 或命令报错时输出不是 JSON，按空列表处理
+    nonisolated static func models(_ json: String) -> [LMSModel] {
+        guard let arr = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [[String: Any]]
+        else { return [] }
+        return arr.compactMap { d in
+            guard let key = d["modelKey"] as? String else { return nil }
+            return LMSModel(key: key,
+                            name: d["displayName"] as? String ?? key,
+                            sizeGB: (d["sizeBytes"] as? Double ?? 0) / 1e9,
+                            identifier: d["identifier"] as? String ?? "",
+                            // JSON 里是小写（"idle"），与文本输出的 IDLE 统一成大写
+                            status: (d["status"] as? String ?? "").uppercased(),
+                            context: d["contextLength"] as? Int ?? 0)
+        }
     }
 
     // MARK: - 客户端探测

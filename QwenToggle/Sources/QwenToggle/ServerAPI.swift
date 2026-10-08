@@ -327,7 +327,7 @@ enum ServerAPI {
 
 // MARK: - HuggingFace 搜索与下载
 // 搜索走官方 API（hf-mirror 对 /api/* 只会 308 重定向回官方，镜像不了），
-// 下载走 hf-mirror + aria2c 多线程。
+// 下载优先走 ModelScope（sha256 与 HuggingFace 一致的文件），其余走 hf-mirror，aria2c 多线程。
 
 struct HubModel: Identifiable, Sendable, Equatable {
     let id: String

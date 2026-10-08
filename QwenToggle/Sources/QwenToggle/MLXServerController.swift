@@ -342,7 +342,7 @@ final class MLXServerController: ObservableObject {
 
     func startDownload(_ repo: String) {
         downloadDismissed = false
-        log.log(.info, "开始下载 \(repo)", detail: "走 hf-mirror.com + aria2c 多线程")
+        log.log(.info, "开始下载 \(repo)", detail: "优先走 ModelScope，其余走 hf-mirror.com，aria2c 多线程")
         Task.detached(priority: .userInitiated) {
             let msg = ServerAPI.hubDownload(repo)
             await MainActor.run { [weak self] in self?.log.log(.info, msg) }

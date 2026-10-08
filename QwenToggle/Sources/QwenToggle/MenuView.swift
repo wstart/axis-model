@@ -170,36 +170,62 @@ struct MenuView: View {
 
     private var modelCard: some View {
         VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                Circle()
-                    .fill(statusColor)
-                    .frame(width: 7, height: 7)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(Target.displayName)
+            if c.loaded.isEmpty {
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(Color.secondary.opacity(0.4))
+                        .frame(width: 7, height: 7)
+                    Text("未加载模型")
                         .font(.system(size: 12, weight: .medium))
-                        .lineLimit(1)
-                    Text(subtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    Spacer()
                 }
-                Spacer()
+            }
+            ForEach(c.loaded) { m in
+                HStack(spacing: 8) {
+                    Circle()
+                        .fill(statusColor(m.status))
+                        .frame(width: 7, height: 7)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(m.name)
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                        Text(subtitle(m))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button { c.unload(m) } label: {
+                        Image(systemName: "eject.fill").font(.system(size: 9))
+                    }
+                    .controlSize(.small)
+                    .disabled(c.busy)
+                    .help("卸载")
+                }
             }
 
-            Button {
-                c.toggleModel()
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: c.modelLoaded ? "eject.fill" : "play.fill")
-                        .font(.system(size: 9))
-                    Text(buttonTitle)
-                        .font(.system(size: 12, weight: .medium))
+            // 列表就是 LM Studio 里已有的模型（lms ls），这里不另行指定
+            Menu {
+                ForEach(c.available) { m in
+                    let on = c.loaded.contains { $0.key == m.key }
+                    Button { c.load(m) } label: {
+                        HStack {
+                            if on { Image(systemName: "checkmark") }
+                            Text("\(m.name)  ·  \(m.sizeText)")
+                        }
+                    }
+                    .disabled(on)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 4)
+                if c.available.isEmpty {
+                    Text("LM Studio 里还没有模型")
+                }
+                Divider()
+                Button("刷新列表") { c.refreshAvailable() }
+            } label: {
+                Label(c.busy ? c.busyLabel : "加载模型", systemImage: "play.fill")
+                    .font(.system(size: 12, weight: .medium))
             }
-            .buttonStyle(.borderedProminent)
-            .tint(c.modelLoaded ? .secondary : .accentColor)
+            .menuStyle(.button)
             .disabled(c.busy || !c.serverOn)
 
             if !c.serverOn {
@@ -210,34 +236,24 @@ struct MenuView: View {
         }
     }
 
-    private var statusColor: Color {
-        if !c.modelLoaded { return .secondary.opacity(0.4) }
-        switch c.modelStatus {
-        case "IDLE": return .green
+    private func statusColor(_ status: String) -> Color {
+        switch status {
         case "GENERATING", "PROCESSINGPROMPT": return .blue
         default: return .green
         }
     }
 
-    private var subtitle: String {
-        if c.busy { return c.busyLabel }
-        guard c.modelLoaded else { return "未加载" }
-        var parts: [String] = []
-        if !c.modelSize.isEmpty { parts.append(c.modelSize) }
-        switch c.modelStatus {
+    private func subtitle(_ m: LMSModel) -> String {
+        var parts = [m.sizeText]
+        switch m.status {
         case "GENERATING": parts.append("生成中")
         case "PROCESSINGPROMPT": parts.append("处理提示中")
         default: parts.append("就绪")
         }
-        if !c.contextLen.isEmpty, let n = Int(c.contextLen) {
-            parts.append("\(n / 1024)K 上下文")
+        if m.context > 0 {
+            parts.append("\(m.context / 1024)K 上下文")
         }
         return parts.joined(separator: " · ")
-    }
-
-    private var buttonTitle: String {
-        if c.busy { return c.busyLabel }
-        return c.modelLoaded ? "卸载模型" : "加载模型"
     }
 
     // MARK: 错误
