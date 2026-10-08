@@ -70,6 +70,7 @@ final class LMSController: ObservableObject {
     private var lastLoaded: [String]?
     private var lastStatus = ""
     private var opStart: Date?
+    private var refreshing = false
 
     // MARK: - 生命周期
 
@@ -105,6 +106,8 @@ final class LMSController: ObservableObject {
 
     func refresh() {
         guard !busy else { return }   // 操作进行中不打断
+        guard !refreshing else { return }   // 上一轮还没回来（lms 慢）就不再叠一轮
+        refreshing = true
         wiredGB = Self.wiredMemoryGB()
 
         Task.detached(priority: .utility) {
@@ -113,7 +116,9 @@ final class LMSController: ObservableObject {
             let info = Self.parse(status: status.output, ps: ps.output)
             let clients = Self.detectClients()
             await MainActor.run { [weak self] in
-                guard let self, !self.busy else { return }
+                guard let self else { return }
+                self.refreshing = false
+                guard !self.busy else { return }
                 self.applyState(info, clients: clients)
             }
         }
@@ -193,14 +198,14 @@ final class LMSController: ObservableObject {
 
     /// 加载参数和 API 里的模型名都交给 LM Studio：用户在它界面里给模型设的默认值照常生效
     func load(_ m: LMSModel) {
-        perform(["load", m.key, "-y"], verb: "加载")
+        perform(["load", m.key, "-y"], verb: "加载", timeout: 300)   // 几十 GB 的模型本来就要加载一阵
     }
 
     func unload(_ m: LMSModel) {
-        perform(["unload", m.id], verb: "卸载")
+        perform(["unload", m.id], verb: "卸载", timeout: 30)
     }
 
-    private func perform(_ args: [String], verb: String) {
+    private func perform(_ args: [String], verb: String, timeout: TimeInterval) {
         busy = true
         busyLabel = "\(verb)中…"
         lastError = nil
@@ -210,7 +215,7 @@ final class LMSController: ObservableObject {
                 detail: "lms " + args.joined(separator: " "))
 
         Task.detached(priority: .userInitiated) {
-            let r = Self.run(args)
+            let r = Self.run(args, timeout: timeout)
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 let secs = self.opStart.map { Date().timeIntervalSince($0) } ?? 0
@@ -277,7 +282,7 @@ final class LMSController: ObservableObject {
             ?? candidates[0]
     }
 
-    nonisolated static func run(_ args: [String]) -> CmdResult {
+    nonisolated static func run(_ args: [String], timeout: TimeInterval = 15) -> CmdResult {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: lmsPath)
         p.arguments = args
@@ -293,8 +298,17 @@ final class LMSController: ObservableObject {
         do { try p.run() } catch {
             return CmdResult(code: -1, output: "无法执行 lms：\(error.localizedDescription)")
         }
+        // LM Studio 无响应时 lms 会一直不返回，而调用方占着后台线程：
+        // 16 个线程卡满后整个应用（含推理服务面板）都停止刷新。到点结束它。
+        let pid = p.processIdentifier
+        let watchdog = DispatchWorkItem { kill(pid, SIGTERM) }
+        DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
+        watchdog.cancel()
+        if p.terminationReason == .uncaughtSignal {
+            return CmdResult(code: -1, output: "LM Studio 无响应（lms 超过 \(Int(timeout)) 秒未返回）")
+        }
         let raw = String(data: data, encoding: .utf8) ?? ""
         return CmdResult(code: p.terminationStatus, output: stripANSI(raw))
     }
