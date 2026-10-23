@@ -3,7 +3,7 @@ import AppKit
 
 @main
 struct QwenToggleApp: App {
-    @StateObject private var controller = LMSController()
+    @StateObject private var monitor = SystemMonitor()
     @StateObject private var server = MLXServerController()
     @StateObject private var updater = Updater()
     @StateObject private var logStore = LogStore.shared
@@ -16,8 +16,8 @@ struct QwenToggleApp: App {
 
     var body: some Scene {
         MenuBarExtra {
-            MenuView(c: controller, s: server, u: updater)
-                .onAppear { controller.start() }
+            MenuView(c: monitor, s: server, u: updater)
+                .onAppear { monitor.start() }
         } label: {
             // 下载中直接把百分比写在菜单栏上：这是唯一不用点开就能看到的
             // 位置，否则用户得先点开菜单才知道下载到哪了。

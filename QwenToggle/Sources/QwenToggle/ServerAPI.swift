@@ -271,7 +271,7 @@ enum ServerAPI {
     }
 
     static func parseHealth(_ j: [String: Any]?) -> Health {
-        // 没有 status 的 JSON 不是本服务的应答（比如 1234 端口被 LM Studio 占着），按连不上处理
+        // 没有 status 的 JSON 不是本服务的应答（比如 1234 端口被别的程序占着），按连不上处理
         guard let j, let status = j["status"] as? String else { return Health() }
         var h = Health()
         switch status {
