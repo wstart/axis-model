@@ -486,11 +486,25 @@ struct HubRepoInfo: Sendable, Equatable {
     var sizeGB: Double = 0
     var files: Int = 0
     var mlxReady: Bool = false
+    var format = ""                  // mlx / gguf；旧服务不报
+    var variants: [GGUFVariant] = [] // GGUF 仓库里的各量化版本
+    var hasMMProj = false            // 带视觉投影，下载后能看图
+}
+
+/// GGUF 仓库里的一个量化版本（如 UD-Q4_K_XL）。一个仓库通常放十几个版本，
+/// 整仓下载动辄上百 GB，只能选一个下
+struct GGUFVariant: Identifiable, Sendable, Equatable {
+    let name: String
+    let sizeGB: Double
+    let supported: Bool
+    let reason: String
+    var id: String { name }
 }
 
 struct DownloadState: Sendable, Equatable {
     var status: String = "idle"      // idle / running / done / stopped
     var repo: String = ""
+    var variant: String = ""         // 只下 GGUF 仓库里的一个版本时的版本名
     var sizeGB: Double = 0
     var totalGB: Double = 0
     var percent: Double = 0
@@ -503,7 +517,10 @@ struct DownloadState: Sendable, Equatable {
     /// 有内容可展示：下载中，或刚结束还没被用户关掉
     var active: Bool { status != "idle" && !repo.isEmpty }
 
-    var name: String { repo.split(separator: "/").last.map(String.init) ?? repo }
+    var name: String {
+        let n = repo.split(separator: "/").last.map(String.init) ?? repo
+        return variant.isEmpty ? n : "\(n) · \(variant)"
+    }
 
     /// hfgrab 最后一行有效输出，比百分比更能说明"此刻在干什么"
     var lastLogLine: String {
@@ -557,22 +574,45 @@ extension ServerAPI {
         guard let j = r.json else {
             return ("", HubRepoInfo(), r.error ?? "服务无响应（确认推理服务在运行）")
         }
-        if let err = j["error"] as? String { return ("", HubRepoInfo(), err) }
-        return (j["repo"] as? String ?? "",
-                HubRepoInfo(sizeGB: j["size_gb"] as? Double ?? 0,
-                            files: j["files"] as? Int ?? 0,
-                            mlxReady: j["mlx_ready"] as? Bool ?? false),
-                nil)
+        return parseResolve(j)
     }
 
-    static func hubDownload(_ repo: String) -> String {
+    static func parseResolve(_ j: [String: Any]) -> (repo: String, info: HubRepoInfo, error: String?) {
+        if let err = j["error"] as? String { return ("", HubRepoInfo(), err) }
+        var info = HubRepoInfo(sizeGB: j["size_gb"] as? Double ?? 0,
+                               files: j["files"] as? Int ?? 0,
+                               mlxReady: j["mlx_ready"] as? Bool ?? false)
+        info.format = j["format"] as? String ?? ""
+        info.variants = ((j["variants"] as? [[String: Any]]) ?? []).compactMap { d in
+            guard let name = d["name"] as? String else { return nil }
+            return GGUFVariant(name: name, sizeGB: d["size_gb"] as? Double ?? 0,
+                               supported: d["supported"] as? Bool ?? true,
+                               reason: d["reason"] as? String ?? "")
+        }
+        // 视觉投影文件：服务端给文件名或明细，有值即算
+        switch j["mmproj"] {
+        case let s as String:          info.hasMMProj = !s.isEmpty
+        case let b as Bool:            info.hasMMProj = b
+        case let a as [Any]:           info.hasMMProj = !a.isEmpty
+        case is [String: Any]:         info.hasMMProj = true
+        default:                       info.hasMMProj = false
+        }
+        return (j["repo"] as? String ?? "", info, nil)
+    }
+
+    /// variant：只下 GGUF 仓库里的这一个量化版本
+    static func hubDownload(_ repo: String, variant: String = "") -> String {
         // 用 postDetailed：普通 post 把超时、连不上、返回非 JSON 三类失败
         // 统统变成 nil，上层只能报「无响应」，出问题毫无线索。
-        let r = postDetailed("/hub/download", ["repo": repo], timeout: 60)
+        var body: [String: Any] = ["repo": repo]
+        if !variant.isEmpty { body["variant"] = variant }
+        let r = postDetailed("/hub/download", body, timeout: 60)
         guard let j = r.json else {
             return "启动失败：\(r.error ?? "服务无响应，确认推理服务在运行")"
         }
-        if (j["ok"] as? Bool) == true { return "已开始下载 \(repo)" }
+        if (j["ok"] as? Bool) == true {
+            return "已开始下载 \(repo)" + (variant.isEmpty ? "" : "（\(variant)）")
+        }
         return (j["error"] as? String) ?? "下载启动失败（服务端未说明原因）"
     }
 
@@ -586,6 +626,7 @@ extension ServerAPI {
         var s = DownloadState()
         s.status = j["status"] as? String ?? "idle"
         s.repo = j["repo"] as? String ?? ""
+        s.variant = j["variant"] as? String ?? ""
         s.sizeGB = j["size_gb"] as? Double ?? 0
         s.totalGB = j["total_gb"] as? Double ?? 0
         s.percent = j["percent"] as? Double ?? 0

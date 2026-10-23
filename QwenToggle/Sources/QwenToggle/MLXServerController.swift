@@ -478,11 +478,13 @@ final class MLXServerController: ObservableObject {
 
     func dismissDownload() { downloadDismissed = true }
 
-    func startDownload(_ repo: String) {
+    /// variant：GGUF 仓库只下这一个量化版本（「继续」时沿用原来的版本）
+    func startDownload(_ repo: String, variant: String = "") {
         downloadDismissed = false
-        log.log(.info, "开始下载 \(repo)", detail: "优先走 ModelScope，其余走 hf-mirror.com，aria2c 多线程")
+        log.log(.info, "开始下载 \(repo)" + (variant.isEmpty ? "" : "（\(variant)）"),
+                detail: "优先走 ModelScope，其余走 hf-mirror.com，aria2c 多线程")
         Task.detached(priority: .userInitiated) {
-            let msg = ServerAPI.hubDownload(repo)
+            let msg = ServerAPI.hubDownload(repo, variant: variant)
             await MainActor.run { [weak self] in self?.log.log(.info, msg) }
         }
     }

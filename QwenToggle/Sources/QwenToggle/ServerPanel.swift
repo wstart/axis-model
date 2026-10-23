@@ -158,7 +158,7 @@ struct ServerPanel: View {
     private func pickDirectory() {
         let panel = NSOpenPanel()
         panel.title = "选择模型目录"
-        panel.message = "选择包含 config.json 与 .safetensors 的 MLX 模型目录"
+        panel.message = "选择模型目录：MLX 含 config.json 与 .safetensors，GGUF 含 .gguf 文件"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
@@ -229,8 +229,8 @@ struct ServerPanel: View {
         // 关键标记
         if lower.contains("abliterated") || lower.contains("uncensored") { parts.append("去围栏") }
         if lower.contains("instruct") { parts.append("Inst") }
-        // 量化档位
-        if let q = raw.range(of: #"(?i)(\d+(\.\d+)?bit|bf16|mxfp\d|oQ\d|OptiQ[-\w]*)"#,
+        // 量化档位（含 GGUF 的 Q4_K_M、UD-Q4_K_XL、IQ4_XS 这类写法）
+        if let q = raw.range(of: #"(?i)(\d+(\.\d+)?bit|bf16|mxfp\d|oQ\d|OptiQ[-\w]*|(UD-)?I?Q\d+_[0-9A-Z_]+)"#,
                              options: .regularExpression) {
             parts.append(String(raw[q]))
         }

@@ -58,9 +58,10 @@ struct DownloadBanner: View {
                 Button("停止") { s.stopDownload() }
                     .controlSize(.small)
             } else {
-                // 断点保留着，一键接着下；完成的则直接收起
+                // 断点保留着，一键接着下；完成的则直接收起。GGUF 沿用原来选的版本，
+                // 不然会变成整仓下载
                 if s.download.status == "stopped" {
-                    Button("继续") { s.startDownload(s.download.repo) }
+                    Button("继续") { s.startDownload(s.download.repo, variant: s.download.variant) }
                         .controlSize(.small)
                 }
                 Button {
