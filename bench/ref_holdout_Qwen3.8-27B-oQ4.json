@@ -1,0 +1,196 @@
+{
+ "a1": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-a/lib/parser.py"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "t1": [
+  [
+   "text",
+   "{\n  \"isNewTopic\": true,\n  \"title\": \"Parser API Description\"\n}"
+  ],
+  [
+   "stop",
+   "end_turn"
+  ]
+ ],
+ "a2": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "wc -l /work/project-a/lib/parser.py"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "a3": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "wc -l /work/project-a/lib/parser.py; echo ---; grep -n \"^def \\|^class \\|^__all__\\|^    def \" /work/project-a/lib/parser.py | head -80"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "a4": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "wc -l /work/project-a/lib/parser.py; echo ---; grep -n \"^def \\|^class \\|^__all__\\|^    def \" /work/project-a/lib/parser.py"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "a5": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "ls /work/project-a"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "b1": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-b/docs/setup.md"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "t2": [
+  [
+   "text",
+   "{\n  \"isNewTopic\": true,\n  \"title\": \"Project Setup Steps\"\n}"
+  ],
+  [
+   "stop",
+   "end_turn"
+  ]
+ ],
+ "b2": [
+  [
+   "text",
+   "The file at `/work/project-b/docs/setup.md` doesn't contain setup steps — it's actually the docstring and source of Python's `statistics` module (functions like `mean`, `median`, `stdev`, etc.).\n\nLet me check if there's a different setup file:\n\n"
+  ],
+  [
+   "tool_use",
+   "Glob",
+   "{\"pattern\":\"**/setup*"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ],
+ "a6": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "ls /work/project-a"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "d1": [
+  [
+   "text",
+   ""
+  ],
+  [
+   "calls",
+   [
+    [
+     "Grep",
+     {
+      "pattern": "logging",
+      "path": "."
+     }
+    ]
+   ]
+  ],
+  [
+   "stop",
+   "tool_calls"
+  ]
+ ],
+ "d2": [
+  [
+   "text",
+   ""
+  ],
+  [
+   "calls",
+   [
+    [
+     "Grep",
+     {
+      "pattern": "logging",
+      "path": ".",
+      "glob": "*.py"
+     }
+    ]
+   ]
+  ],
+  [
+   "stop",
+   "tool_calls"
+  ]
+ ],
+ "a7": [
+  [
+   "text",
+   "Use **Glob** instead of Bash when you need to find files by pattern. It's faster, cleaner, and purpose-built for that task.\n\n**Use Glob when:**\n- Finding files by name pattern: `*.py`, `"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ],
+ "a8": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "ls /work/project-a"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ]
+}

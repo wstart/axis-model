@@ -1,0 +1,198 @@
+{
+ "a1": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-a/src/config.py"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "t1": [
+  [
+   "text",
+   "{\n  \"isNewTopic\": true,\n  \"title\": \"Config File Analysis\"\n}"
+  ],
+  [
+   "stop",
+   "end_turn"
+  ]
+ ],
+ "a2": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "wc -l /work/project-a/src/config.py"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "a3": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "wc -l /work/project-a/src/config.py; ls -la /work/project-a/src/"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "a4": [
+  [
+   "text",
+   "The file `/work/project-a/src/config.py` is a configuration file parser (a `ConfigParser`-style module) that reads and manages INI-style files with `[section]` headers and `name: value` entries, supporting features like defaults, delimiters, comments, interpolation, and type converters. It provides methods for reading from files, strings, or dictionaries, and for querying sections"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ],
+ "a5": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "ls -la /work/project-a",
+    "description": "List project root files"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "b1": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-b/README.md"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "t2": [
+  [
+   "text",
+   "{\n  \"isNewTopic\": true,\n  \"title\": \"Project B README\"\n}"
+  ],
+  [
+   "stop",
+   "end_turn"
+  ]
+ ],
+ "b2": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "wc -l /work/project-b/README.md"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "a6": [
+  [
+   "tool_use",
+   "Grep",
+   {
+    "pattern": "def parse_args",
+    "path": "/work/project-a"
+   }
+  ],
+  [
+   "tool_use",
+   "Grep",
+   "{\"pattern\":\"parse_args"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ],
+ "d1": [
+  [
+   "text",
+   ""
+  ],
+  [
+   "calls",
+   [
+    [
+     "Grep",
+     {
+      "pattern": "cache",
+      "path": "email/message.py"
+     }
+    ]
+   ]
+  ],
+  [
+   "stop",
+   "tool_calls"
+  ]
+ ],
+ "d2": [
+  [
+   "text",
+   ""
+  ],
+  [
+   "calls",
+   [
+    [
+     "Grep",
+     {
+      "pattern": "cache",
+      "path": "email"
+     }
+    ]
+   ]
+  ],
+  [
+   "stop",
+   "tool_calls"
+  ]
+ ],
+ "a7": [
+  [
+   "text",
+   "The **Read** and **Grep** tools serve different purposes:\n\n**Read**\n- Opens a file and returns its content (optionally with an offset/limit for partial reads).\n- Use it when you need to see"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ],
+ "a8": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "ls -la /work/project-a",
+    "description": "List project root files"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ]
+}
