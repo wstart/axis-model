@@ -439,6 +439,7 @@ def main():
     ENGINE = backend.Backend("", "", ctx_dir, cache_dir, port=args.port + 1)
     # 状态文件按端口分开：基准、测试实例也是命令行起的，共用一份会把线上服务记的模型覆盖掉
     ENGINE.startup(args.model, args.model_id, backend.STATE_DIR / f"state-{args.port}.json")
+    threading.Thread(target=ENGINE.watch, daemon=True).start()
 
     # launchd 停服务发的是 SIGTERM：先让 splash 把前缀缓存写盘再退出，下次启动直接接上
     def _on_term(signum, frame):

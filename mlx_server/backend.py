@@ -26,6 +26,9 @@ MODEL_ALIAS = "axis_model"
 DOWNLOADER: "hub.Downloader | None" = None
 # 记下当前模型的状态文件放在这里，按端口分文件（见 Backend.startup）
 STATE_DIR = Path("~/Library/Application Support/AxisModel").expanduser()
+# 看门狗每隔多久查一次 splash；RECOVER_WINDOW 秒内最多自动恢复 RECOVER_LIMIT 次
+WATCH_INTERVAL = 10
+RECOVER_WINDOW, RECOVER_LIMIT = 600, 3
 
 
 # ---------------- 模型目录 ----------------
@@ -229,8 +232,9 @@ class Backend:
         self.splash = splash_backend.Splash(port, cache_dir, MODEL_ALIAS)
         self._load_error: Exception | None = None
         self._lock = threading.Lock()
-        self._serving: dict[str, Any] | None = None     # 该在跑的模型：切换失败时回滚用
+        self._serving: dict[str, Any] | None = None     # 该在跑的模型：回滚与看门狗恢复用
         self._waiter: threading.Thread | None = None    # 等草稿下载的线程
+        self._recoveries: list[float] = []              # 看门狗最近几次恢复的时间
         self._state_file: Path | None = None            # 见 startup
         self._model_arg = ""
 
@@ -278,7 +282,7 @@ class Backend:
         旧模型还在服务时，先把检查和准备都做完（家族、草稿、准备目录）：缺草稿要
         下载几十分钟，这期间不能让服务待命。都通过了才停旧的起新的——两份
         几十 GB 的权重同时在内存里放不下。新的起不来，就用旧模型的准备目录把它
-        恢复回来。reason 是 startup / switch，/health 据此显示。
+        恢复回来。reason 是 startup / switch / recover，/health 据此显示。
         """
         with self._lock:
             return self._load_locked(path, model_id, reason)
@@ -287,7 +291,7 @@ class Backend:
         p = Path(path).expanduser()
         # 没起名或用的是旧默认值 local 时，用目录名：菜单栏里要看得出是哪个模型
         mid = model_id if model_id not in ("", "local") else p.name
-        if self.pending and self.pending["path"] != str(p):
+        if reason != "recover" and self.pending and self.pending["path"] != str(p):
             self.pending = None         # 又选了别的模型，之前等草稿的那个不再自动切
         self.loading = {"model": mid, "reason": reason, "since": int(time.time())}
         t = time.time()
@@ -332,6 +336,8 @@ class Backend:
                             "format": info["format"], "family": info["family"],
                             "vision": info["vision"]})
             self._load_error = None      # 换上来的模型能用了，别再挂着之前的错误
+            if reason != "recover":
+                self._recoveries.clear()    # 用户手动加载过，看门狗重新计数
             took = time.time() - t
             if old and old["id"] != mid:
                 print(f"[切换] {old['id']} → {mid}，耗时 {took:.1f}s", flush=True)
@@ -404,3 +410,59 @@ class Backend:
                 return
             print(f"[加载] {self._load_locked(pending['path'], pending['model'], 'switch')}",
                   flush=True)
+
+    # ---------------- 看门狗 ----------------
+
+    def watch(self):
+        """每 WATCH_INTERVAL 秒查一次 splash，死了就重新加载当前模型。"""
+        while True:
+            time.sleep(WATCH_INTERVAL)
+            try:
+                self.check_engine()
+            except Exception as e:  # noqa: BLE001  看门狗线程自己不能因意外退出
+                print(f"[看门狗] 检查出错：{e}", flush=True)
+
+    def _engine_down(self) -> str:
+        """splash 用不了时返回原因，否则空串。
+
+        不看 /ready：内存紧张时它也回 503，模型其实还在。splash 引擎 60 秒内连崩
+        3 次后不再自己重启，进程还在、请求全回 500，只有 /status 的
+        transport.stopped 看得出来。
+        """
+        p = self.splash.proc
+        if p is None or p.poll() is not None:
+            return f"splash 进程已退出（退出码 {p.returncode if p else '未知'}）"
+        tr = (self.splash.status() or {}).get("transport") or {}
+        if tr.get("stopped"):
+            return f"splash 引擎反复崩溃后已停止自动重启（{tr.get('error') or '未说明原因'}）"
+        return ""
+
+    def check_engine(self):
+        """看门狗的一次检查。正在加载或切换时跳过，由那边负责。"""
+        serving = self._serving
+        if not serving or not self._engine_down():
+            return
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            why = self._engine_down()
+            if self._serving is not serving or not why:     # 期间换了模型，或已恢复
+                return
+            now = time.time()
+            self._recoveries = [t for t in self._recoveries if now - t < RECOVER_WINDOW]
+            if len(self._recoveries) >= RECOVER_LIMIT:
+                # 反复恢复反复挂，多半是模型或机器的问题，别无休止地重载几十 GB
+                self._serving = None
+                self.model_path = ""
+                self.splash.stop()
+                self._load_error = SplashError(
+                    f"推理引擎 {RECOVER_WINDOW // 60} 分钟内自动恢复了 {RECOVER_LIMIT} 次仍然故障，"
+                    f"已停止自动恢复，请在应用里重新加载模型。最近一次：{why}")
+                print(f"[看门狗] {self._load_error}", flush=True)
+                return
+            self._recoveries.append(now)
+            print(f"[看门狗] {why}，重新加载 {serving['id']}", flush=True)
+            print(f"[看门狗] {self._load_locked(serving['path'], serving['id'], 'recover')}",
+                  flush=True)
+        finally:
+            self._lock.release()

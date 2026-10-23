@@ -527,6 +527,78 @@ def test_choosing_another_model_cancels_pending_switch(fake_engine, monkeypatch)
     assert not waiter.is_alive() and eng.model_path == str(a)
 
 
+# ---------- 看门狗 ----------
+
+def loaded_backend(fake_engine) -> backend.Backend:
+    d = make_model(fake_engine.root, "Qwen3.6-35B-A3B-8bit")
+    eng = backend.Backend("", "", None, port=1)
+    assert "已加载" in eng.load(str(d))
+    return eng
+
+
+def test_watchdog_reloads_after_splash_exits(fake_engine):
+    eng = loaded_backend(fake_engine)
+    gen = eng.generation
+    eng.check_engine()
+    assert fake_engine.starts == ["Qwen3.6-35B-A3B-8bit"]     # 活着时什么都不做
+    eng.splash.proc.kill()
+    assert not eng.ready
+    eng.check_engine()
+    assert eng.ready and eng.generation == gen + 1
+    assert fake_engine.starts == ["Qwen3.6-35B-A3B-8bit"] * 2
+
+
+def test_watchdog_reloads_when_engine_stopped_restarting(fake_engine):
+    """splash 引擎 60 秒内连崩 3 次就不再重启：进程还在，请求全回 500。"""
+    eng = loaded_backend(fake_engine)
+    fake_engine.status = {"transport": {"stopped": True, "error": "engine failed"}}
+    eng.check_engine()
+    assert len(fake_engine.starts) == 2 and eng.ready
+
+
+def test_watchdog_ignores_unanswered_status(fake_engine, monkeypatch):
+    """/status 一时没回（splash 正忙）不等于死了；也不看 /ready（内存紧张时它也回 503）。"""
+    eng = loaded_backend(fake_engine)
+    monkeypatch.setattr(splash_backend.Splash, "status", lambda self: None)
+    eng.check_engine()
+    assert len(fake_engine.starts) == 1
+
+
+def test_watchdog_skips_while_loading(fake_engine):
+    eng = loaded_backend(fake_engine)
+    eng.splash.proc.kill()
+    with eng._lock:
+        eng.check_engine()
+    assert len(fake_engine.starts) == 1
+
+
+def test_watchdog_gives_up_after_repeated_failures(fake_engine, serve):
+    eng = loaded_backend(fake_engine)
+    fake_engine.fail.add("Qwen3.6-35B-A3B-8bit")
+    for _ in range(backend.RECOVER_LIMIT):
+        eng.splash.proc.kill()
+        eng.check_engine()
+        assert not eng.ready
+    eng.check_engine()
+    assert "停止自动恢复" in str(eng._load_error)
+    port = serve(eng)
+    h = json.loads(request(port, "GET", "/health")[1])
+    assert h["status"] == "standby" and "停止自动恢复" in h["error"]
+    # 停手之后不再尝试
+    fake_engine.fail.clear()
+    eng.check_engine()
+    assert not eng.ready and fake_engine.starts == ["Qwen3.6-35B-A3B-8bit"]
+
+
+def test_recovery_keeps_pending_switch(fake_engine, monkeypatch):
+    """看门狗重载当前模型不算用户换了模型，等草稿的自动切换不能被它取消。"""
+    eng = loaded_backend(fake_engine)
+    eng.pending = {"model": "x", "path": "/models/x", "draft_repo": "incoai/x"}
+    eng.splash.proc.kill()
+    eng.check_engine()
+    assert eng.ready and eng.pending
+
+
 # ---------- 记住模型、显示真实模型名 ----------
 
 def test_model_id_defaults_to_dir_name(fake_engine):
