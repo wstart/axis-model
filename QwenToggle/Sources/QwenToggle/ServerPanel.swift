@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// 菜单栏里的推理服务面板：状态 + TPM/RPM
+/// 菜单栏里的推理服务面板：状态 + 实时指标
 struct ServerPanel: View {
     @ObservedObject var s: MLXServerController
     @Environment(\.openWindow) private var openWindow
@@ -179,30 +179,54 @@ struct ServerPanel: View {
         return short.count < raw.count ? short : String(raw.prefix(24)) + "…"
     }
 
-    // 指标区
+    // 指标区。生成速度、首字延迟取最近若干次请求，命中率取累计：空闲时保留上次的值，
+    // 不再像 60 秒窗口那样一闲就全是 0
     private var metrics: some View {
         VStack(spacing: 6) {
             HStack(spacing: 0) {
-                stat("RPM", String(format: "%.1f", s.stats.rpm), .accentColor)
+                stat("生成 tok/s", s.stats.decodeTps.map { String(format: "%.0f", $0) } ?? "—", .accentColor)
                 divider
-                stat("TPM 入", fmt(s.stats.tpmIn), .blue)
+                stat("首字延迟", s.stats.ttftP50.map(Self.secondsText) ?? "—", .blue)
                 divider
-                stat("TPM 出", fmt(s.stats.tpmOut), .purple)
-                divider
-                stat("缓存", String(format: "%.0f%%", s.stats.cacheHitRate),
-                     s.stats.cacheHitRate > 50 ? .green : .orange)
+                stat("累计缓存命中", s.stats.cacheHitRateTotal.map { String(format: "%.0f%%", $0) } ?? "—",
+                     cacheColor)
             }
             .padding(.vertical, 7)
             .background(Color.secondary.opacity(0.07))
             .clipShape(RoundedRectangle(cornerRadius: 6))
 
+            if let w = s.stats.pressureWarning {
+                Label(w, systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            // 有请求在处理时这一行换成进度，位置不变，指标格子不会上下跳
             HStack {
-                Text("累计 \(s.stats.totalRequests) 次请求")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.tertiary)
+                if let a = s.stats.activityText {
+                    Text(a)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.blue)
+                        .lineLimit(1)
+                } else {
+                    Text("累计 \(s.stats.totalRequests) 次请求")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                }
                 Spacer()
             }
         }
+    }
+
+    /// 还没有请求时没有命中率可言，用中性色；低于一半才标橙
+    private var cacheColor: Color {
+        guard let r = s.stats.cacheHitRateTotal else { return .secondary }
+        return r >= 50 ? .green : .orange
+    }
+
+    static func secondsText(_ t: Double) -> String {
+        String(format: t < 10 ? "%.2fs" : "%.1fs", t)
     }
 
     private var divider: some View {
@@ -219,10 +243,6 @@ struct ServerPanel: View {
                 .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private func fmt(_ n: Int) -> String {
-        n >= 10000 ? String(format: "%.1fk", Double(n) / 1000) : "\(n)"
     }
 }
 

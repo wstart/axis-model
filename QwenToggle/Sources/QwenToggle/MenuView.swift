@@ -322,12 +322,13 @@ struct MenuView: View {
 
     /// 服务在跑时显示 splash 的真实占用；否则退回系统 wired。
     /// 系统 wired 不反映 Metal 的统一内存分配，只能当粗略参考。
+    /// 一律按 GiB：128GB 的机器总量显示 128，十进制会显示成 137
     private var memText: String {
         if s.running, s.stats.mlxActiveGB > 0 {
             let total = s.stats.systemTotalGB > 0 ? s.stats.systemTotalGB : c.totalGB
-            return String(format: "%.1f / %.0f GB", s.stats.mlxActiveGB, total)
+            return String(format: "%.1f / %.0f GiB", s.stats.mlxActiveGB, total)
         }
-        return String(format: "%.1f / %.0f GB", c.wiredGB, c.totalGB)
+        return String(format: "%.1f / %.0f GiB", c.wiredGB, c.totalGB)
     }
 
     private var ratio: Double {

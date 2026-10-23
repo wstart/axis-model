@@ -92,7 +92,7 @@ final class LMSController: ObservableObject {
     func start() {
         guard !started else { return }   // MenuBarExtra 的 onAppear 会重复触发
         started = true
-        totalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
+        totalGB = ServerAPI.physicalGiB
         log.log(.info, "应用启动", detail: "lms: \(Self.lmsPath)")
         refresh()    // LM Studio 在运行时，首轮刷新会顺带取一次可加载的模型
         // Swift 5.9 严格并发下，闭包内不能再捕获 weak var 送进并发上下文，
@@ -488,6 +488,7 @@ final class LMSController: ObservableObject {
         if host_page_size(mach_host_self(), &pageSize) != KERN_SUCCESS {
             pageSize = 16384   // Apple Silicon 默认
         }
-        return Double(stats.wire_count) * Double(pageSize) / 1e9
+        // GiB，与面板上的总量（128）同单位
+        return Double(stats.wire_count) * Double(pageSize) / 1_073_741_824
     }
 }

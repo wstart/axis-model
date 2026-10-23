@@ -2,20 +2,73 @@ import Foundation
 
 /// 推理服务的运行时数据
 struct ServerStats: Sendable, Equatable {
-    var rpm: Double = 0
-    var tpmIn: Int = 0
-    var tpmOut: Int = 0
-    var tpmTotal: Int = 0
-    var cacheHitRate: Double = 0
     var totalRequests: Int = 0
     var totalIn: Int = 0
     var totalOut: Int = 0
     var uptime: Double = 0
-    var windowRequests: Int = 0
-    // splash 的 Metal 分配不计入系统 wired，必须读它自己的计数
+    // splash 的 Metal 分配不计入系统 wired，必须读它自己的计数。单位 GiB（解析时已统一）
     var mlxActiveGB: Double = 0     // 模型权重 + 草稿 + KV cache
     var mlxPeakGB: Double = 0       // 历史峰值
     var systemTotalGB: Double = 0
+    // 以下按累计或最近若干次请求算，空闲时保留上次的值，不像 60 秒窗口那样一闲就归零。
+    // 旧服务没有这些字段，为 nil 时面板显示「—」
+    var cacheHitRateTotal: Double?  // 累计缓存命中率 %
+    var decodeTps: Double?          // 最近请求的生成速度（不含预填）
+    var ttftP50: Double?            // 最近请求首字延迟的中位数（秒）
+    var prefillTps: Double?         // 最近请求的预填速度，用来估算预填还剩多久
+    var active: [ActiveRequest] = []
+    var thermalState: String?       // ProcessInfo 的 nominal / fair / serious / critical
+    var memoryPressure: String?     // normal / warn / critical
+
+    /// 有请求在处理时的一行进度，如「预填 9,216/14,352 · 约剩 20s」。
+    /// Claude Code 一次请求动辄上万 token，预填要等十几秒，不显示进度看起来像卡死了
+    var activityText: String? {
+        guard let a = active.first(where: { $0.phase != "queued" }) ?? active.first else { return nil }
+        var text: String
+        if a.phase == "queued" {
+            text = "排队中"
+        } else if a.promptTokens > 0 && a.promptProcessed < a.promptTokens {
+            text = "预填 \(Self.grouped(a.promptProcessed))/\(Self.grouped(a.promptTokens))"
+            if let tps = prefillTps, tps > 0 {
+                let left = Int((Double(a.promptTokens - a.promptProcessed) / tps).rounded(.up))
+                text += " · 约剩 " + (left < 60 ? "\(left)s" : String(format: "%dm%02ds", left / 60, left % 60))
+            }
+        } else {
+            text = "生成中 · 已生成 \(Self.grouped(a.generated)) token"
+        }
+        if active.count > 1 { text += " · 另有 \(active.count - 1) 个请求" }
+        return text
+    }
+
+    /// 过热降频、内存吃紧都会让推理明显变慢，而用户只会觉得「模型变慢了」。
+    /// fair 是推理时的常态，不提示
+    var pressureWarning: String? {
+        var parts: [String] = []
+        switch thermalState?.lowercased() {
+        case "serious":  parts.append("机器偏热，推理可能降速")
+        case "critical": parts.append("机器过热，推理明显降速")
+        default: break
+        }
+        switch memoryPressure?.lowercased() {
+        case nil, "", "normal", "nominal": break
+        case "critical": parts.append("内存严重不足，可能大量换页")
+        default:         parts.append("内存紧张")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "；")
+    }
+
+    /// 千分位写死用英文格式：中文环境下 formatted() 也是逗号，但不该依赖系统设置
+    private static func grouped(_ n: Int) -> String {
+        n.formatted(.number.locale(Locale(identifier: "en_US")))
+    }
+}
+
+/// 一个正在处理的请求（/stats 的 active）
+struct ActiveRequest: Sendable, Equatable {
+    var phase: String = ""
+    var promptTokens: Int = 0
+    var promptProcessed: Int = 0
+    var generated: Int = 0
 }
 
 struct SamplingConfig: Sendable, Equatable {
@@ -172,22 +225,45 @@ enum ServerAPI {
         return .standby(error: j["error"] as? String ?? "")
     }
 
+    /// 本机内存（GiB）。面板上的内存一律按 GiB 显示：128GB 的机器显示 128，而不是十进制的 137
+    static let physicalGiB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
+
     static func stats() -> ServerStats? {
         guard let j = get("/stats") else { return nil }
+        return parseStats(j, physicalGiB: physicalGiB)
+    }
+
+    static func parseStats(_ j: [String: Any], physicalGiB: Double) -> ServerStats {
         var s = ServerStats()
-        s.rpm = j["rpm"] as? Double ?? 0
-        s.tpmIn = j["tpm_in"] as? Int ?? 0
-        s.tpmOut = j["tpm_out"] as? Int ?? 0
-        s.tpmTotal = j["tpm_total"] as? Int ?? 0
-        s.cacheHitRate = j["cache_hit_rate"] as? Double ?? 0
         s.totalRequests = j["total_requests"] as? Int ?? 0
         s.totalIn = j["total_in"] as? Int ?? 0
         s.totalOut = j["total_out"] as? Int ?? 0
         s.uptime = j["uptime"] as? Double ?? 0
-        s.windowRequests = j["window_requests"] as? Int ?? 0
-        s.mlxActiveGB = j["mlx_active_gb"] as? Double ?? 0
-        s.mlxPeakGB = j["mlx_peak_gb"] as? Double ?? 0
-        s.systemTotalGB = j["system_total_gb"] as? Double ?? 0
+        // 旧服务按十进制 GB 报内存（总量 137.4），新服务按 GiB（128）。按它自报的总量
+        // 折算到本机 GiB，新旧两种都显示成「/ 128」
+        let total = j["system_total_gb"] as? Double ?? 0
+        let scale = total > 0 ? physicalGiB / total : 1
+        s.mlxActiveGB = (j["mlx_active_gb"] as? Double ?? 0) * scale
+        s.mlxPeakGB = (j["mlx_peak_gb"] as? Double ?? 0) * scale
+        s.systemTotalGB = physicalGiB
+        if let r = j["cache_hit_rate_total"] as? Double {
+            s.cacheHitRateTotal = r
+        } else if s.totalIn > 0, let cached = j["total_cached"] as? Int {
+            // 旧服务没有累计命中率，用累计命中 token / 累计输入折算
+            s.cacheHitRateTotal = Double(cached) / Double(s.totalIn) * 100
+        }
+        let recent = j["recent"] as? [String: Any] ?? [:]
+        s.decodeTps = recent["decode_tps"] as? Double
+        s.ttftP50 = recent["ttft_p50"] as? Double
+        s.prefillTps = recent["prefill_tps"] as? Double
+        s.active = ((j["active"] as? [[String: Any]]) ?? []).map { d in
+            ActiveRequest(phase: d["phase"] as? String ?? "",
+                          promptTokens: d["prompt_tokens"] as? Int ?? 0,
+                          promptProcessed: d["prompt_processed"] as? Int ?? 0,
+                          generated: d["generated"] as? Int ?? 0)
+        }
+        s.thermalState = j["thermal_state"] as? String
+        s.memoryPressure = j["memory_pressure"] as? String
         return s
     }
 
