@@ -126,8 +126,6 @@ class Config:
         self.top_p = 0.8
         self.top_k = 20
         self.min_p = 0.0
-        self.repetition_penalty = 1.05
-        self.repetition_context_size = 20
         self.max_tokens = 4096          # 客户端没给时的默认上限
         # 默认关闭思考：实测同样问题 47tok/2.8s → 2tok/0.4s，答案一致，
         # 工具调用正确性也不受影响。复杂推理任务可随时打开。
