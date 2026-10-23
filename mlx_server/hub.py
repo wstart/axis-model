@@ -124,12 +124,17 @@ def search(query: str, limit: int = 20, mlx_only: bool = True) -> list[dict[str,
     return out
 
 
-def repo_info(repo_id: str, subdir: str = "") -> dict[str, Any]:
+# 整模型未量化的 GGUF 版本：splash 只加载量化的 GGUF（BF16/F16 只用于其中个别张量）
+FULL_PRECISION = re.compile(r"(^|-)(BF16|F16|F32)$", re.I)
+
+
+def repo_info(repo_id: str, subdir: str = "", variant: str = "") -> dict[str, Any]:
     """取仓库体积与文件清单，用于下载前确认大小。
 
     subdir 非空时只统计该子目录：有些仓库把 2/4/6/8-bit 多个量化版本放在
     各自目录里，整仓体积是实际所需的好几倍，拿整仓数字当分母会让进度条
-    永远走不满。
+    永远走不满。GGUF 仓库同理，列出各个版本（variants）供选择；variant
+    非空时体积只算该版本加视觉投影，与下载的内容一致。
     """
     try:
         info = hfgrab.repo_info(repo_id)
@@ -142,13 +147,17 @@ def repo_info(repo_id: str, subdir: str = "") -> dict[str, Any]:
         info = {"files": [{"path": p, "size": m["size"]} for p, m in ms.items()], "downloads": 0}
     all_names = [f["path"] for f in info["files"]]
     files = info["files"]
-    names = all_names
     if subdir:
         pre = subdir.strip("/") + "/"
-        files = [f for f in files if f["path"].startswith(pre)]
-        names = [f["path"][len(pre):] for f in files]
+        files = [dict(f, path=f["path"][len(pre):]) for f in files if f["path"].startswith(pre)]
+    names = [f["path"] for f in files]
+    variants = ({} if any(n.endswith(".safetensors") for n in names)
+                else hfgrab.gguf_variants(files))
+    projector = hfgrab.gguf_mmproj(files) if variants else None
+    if variant:
+        files = variants.get(variant, []) + ([projector] if projector else [])
     total = sum(f["size"] for f in files)
-    return {
+    out: dict[str, Any] = {
         "id": repo_id + (f"/{subdir}" if subdir else ""),
         "size_gb": round(total / 1e9, 2),
         "files": len(files),
@@ -159,7 +168,22 @@ def repo_info(repo_id: str, subdir: str = "") -> dict[str, Any]:
         # 有 config.json + safetensors 才是本服务能直接加载的 MLX 模型
         "mlx_ready": "config.json" in names
                      and any(n.endswith(".safetensors") for n in names),
+        "format": "gguf" if variants else "mlx",
     }
+    if variants:
+        out["variants"] = sorted((_variant(name, fs) for name, fs in variants.items()),
+                                 key=lambda v: v["size_gb"])
+        out["mmproj"] = projector["path"] if projector else None
+    return out
+
+
+def _variant(name: str, files: list[dict]) -> dict[str, Any]:
+    full = FULL_PRECISION.search(name)
+    return {"name": name, "files": [f["path"] for f in files],
+            "size_gb": round(sum(f["size"] for f in files) / 1e9, 2),
+            "supported": not full,
+            "reason": f"整模型 {full.group(2).upper()}（未量化），splash 只加载量化的 GGUF"
+                      if full else ""}
 
 
 # ---------------- 下载 ----------------
@@ -184,7 +208,8 @@ class Downloader:
     def available(self) -> bool:
         return Path(self._script).exists() and shutil.which("aria2c") is not None
 
-    def start(self, repo_id: str, total_gb: float = 0.0, subdir: str = "") -> dict[str, Any]:
+    def start(self, repo_id: str, total_gb: float = 0.0, subdir: str = "",
+              variant: str = "") -> dict[str, Any]:
         with self.lock:
             if self.proc and self.proc.poll() is None:
                 _log(f"拒绝 {repo_id}：已有下载在进行（{self.state.get('repo')}）")
@@ -193,10 +218,13 @@ class Downloader:
                 _log(f"拒绝 {repo_id}：缺少 aria2c")
                 return {"ok": False, "error": "缺少 aria2c（brew install aria2）"}
 
-            # 落盘目录名带上子目录，避免同一仓库的不同量化互相覆盖
+            # 落盘目录名带上子目录或 GGUF 版本，避免同一仓库的不同量化互相覆盖
+            # （与 hfgrab 的命名一致）
             name = repo_id.split("/")[-1]
             if subdir:
                 name += "-" + subdir.strip("/").replace("/", "-")
+            if variant:
+                name += "-" + variant
             dest = self.dest_root / name
             self.dest_root.mkdir(parents=True, exist_ok=True)
             self._log_path = self.dest_root / f".dl-{name}.log"
@@ -212,14 +240,17 @@ class Downloader:
                    "--stall", "120", "--max-restarts", "10"]
             if subdir:
                 cmd += ["--subdir", subdir]
+            if variant:
+                cmd += ["--variant", variant]
             log = open(self._log_path, "wb")
             self.proc = subprocess.Popen(cmd, cwd=str(self.dest_root), env=env,
                                          stdout=log, stderr=log,
                                          stdin=subprocess.DEVNULL)
-            self.state = {"status": "running", "repo": repo_id, "dest": str(dest),
-                          "total_gb": total_gb, "started": time.time(),
+            self.state = {"status": "running", "repo": repo_id, "variant": variant,
+                          "dest": str(dest), "total_gb": total_gb, "started": time.time(),
                           "last_size": 0, "last_change": time.time()}
-            _log(f"启动 {repo_id}{'/' + subdir if subdir else ''} → {dest}")
+            _log(f"启动 {repo_id}{'/' + subdir if subdir else ''}"
+                 f"{':' + variant if variant else ''} → {dest}")
             _log(f"  镜像 {env['HF_ENDPOINT']} · pid {self.proc.pid} · 明细 {self._log_path}")
             _log(f"  代理 {proxies.get('https_proxy') or proxies.get('all_proxy') or '直连'}")
             return {"ok": True, "repo": repo_id, "dest": str(dest)}

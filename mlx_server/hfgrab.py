@@ -131,6 +131,54 @@ def modelscope_files(repo: str) -> dict[str, dict[str, Any]] | None:
             for f in (d.get("Data") or {}).get("Files") or [] if f.get("Type") == "blob"}
 
 
+# ---------------- GGUF 仓库 ----------------
+
+# 分片 GGUF：NAME-00001-of-00003.gguf
+SPLIT_GGUF = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
+
+
+def gguf_variants(files: list[dict]) -> dict[str, list[dict]]:
+    """GGUF 仓库的各个量化版本 → 该版本的文件（分片按序）。
+
+    GGUF 仓库通常一个版本一份完整模型（unsloth 的 27B 有 30 个版本、整仓 472 GB），
+    只能下其中一个。根目录的每个 .gguf 是一个版本，版本名是去掉所有版本共有的
+    模型名之后的部分（Qwen3.8-27B-UD-Q4_K_XL.gguf → UD-Q4_K_XL，与 splash 的
+    OWNER/REPO:VARIANT 写法一致）；子目录里的分片（BF16/…-00001-of-00002.gguf）
+    合成一个版本，以目录名为名。视觉投影（mmproj）、imatrix 校准数据、
+    MTP/ 下的推测解码头都不是版本。
+    """
+    root: dict[str, list[dict]] = {}
+    out: dict[str, list[dict]] = {}
+    for f in files:
+        p = f["path"]
+        name = p.rsplit("/", 1)[-1]
+        if (not name.endswith(".gguf") or "mmproj" in name.lower()
+                or name.lower().startswith("imatrix")):
+            continue
+        if "/" not in p:
+            root.setdefault(SPLIT_GGUF.sub("", name).removesuffix(".gguf"), []).append(f)
+        elif p.count("/") == 1 and SPLIT_GGUF.search(name) and p.split("/")[0].lower() != "mtp":
+            out.setdefault(p.split("/")[0], []).append(f)
+    if root:
+        words = [stem.split("-") for stem in root]
+        # 只有一个版本时公共部分就是整个名字，至少留最后一节当版本名
+        shared = min(len(os.path.commonprefix(words)), min(map(len, words)) - 1)
+        for stem, fs in root.items():
+            out["-".join(stem.split("-")[shared:])] = fs
+    return {k: sorted(v, key=lambda f: f["path"]) for k, v in out.items()}
+
+
+def gguf_mmproj(files: list[dict]) -> dict | None:
+    """根目录的视觉投影：有 BF16 用 BF16，否则 F16。splash 只认这类不量化的投影。"""
+    for want in ("BF16", "F16"):
+        for f in files:
+            p = f["path"]
+            if ("/" not in p and p.endswith(".gguf") and "mmproj" in p.lower()
+                    and want in p.removesuffix(".gguf").upper().split("-")):
+                return f
+    return None
+
+
 def modelscope_url(repo: str, path: str) -> str:
     return f"{MODELSCOPE}/models/{repo}/resolve/master/{urllib.parse.quote(path)}"
 
@@ -266,7 +314,7 @@ def run_aria(listing: Path, dest: Path, threads: int, jobs: int) -> subprocess.P
 
 def download(repo: str, dest_root: Path, *, threads: int, jobs: int,
              is_dataset: bool, token: str | None, stall_limit: int,
-             max_restarts: int, subdir: str = "") -> int:
+             max_restarts: int, subdir: str = "", variant: str = "") -> int:
     say(f"查询 {repo}")
     ms = None if is_dataset else modelscope_files(repo)
     checked = True                  # ModelScope 的文件是否与 HuggingFace 核对过
@@ -288,7 +336,24 @@ def download(repo: str, dest_root: Path, *, threads: int, jobs: int,
     if not info["files"]:
         die("仓库里没有文件")
 
-    if subdir:
+    # 在这里筛文件清单：此时 info 不论来自 HuggingFace 还是退回的 ModelScope 整仓清单，
+    # 筛一次两种情况都覆盖到
+    note = ""
+    if variant:
+        variants = gguf_variants(info["files"])
+        sel = variants.get(variant)
+        if not sel:
+            die(f"仓库里没有 GGUF 版本 {variant}"
+                + (f"，可选：{', '.join(variants)}" if variants else ""))
+            return 1
+        projector = gguf_mmproj(info["files"])
+        sel = sel + ([projector] if projector else [])
+        for f in sel:
+            f["local"] = f["path"].rsplit("/", 1)[-1]   # 子目录里的分片也摊平到模型目录
+        info["files"] = sel
+        info["total"] = sum(f["size"] for f in sel)
+        note = f"（仅 {variant} 版本" + (f"与视觉投影 {projector['path']}" if projector else "") + "）"
+    elif subdir:
         pre = subdir.strip("/") + "/"
         sel = [f for f in info["files"] if f["path"].startswith(pre)]
         if not sel:
@@ -299,10 +364,15 @@ def download(repo: str, dest_root: Path, *, threads: int, jobs: int,
             f["local"] = f["path"][len(pre):]
         info["files"] = sel
         info["total"] = sum(f["size"] for f in sel)
+        note = f"（仅 {subdir}/）"
+    elif not any(f["path"].endswith(".safetensors") for f in info["files"]) \
+            and (variants := gguf_variants(info["files"])):
+        die(f"这是 GGUF 仓库，每个量化版本都是一份完整模型（整仓 {human(info['total'])}），"
+            f"用 --variant 选一个：{', '.join(variants)}")
+        return 1
 
     ok(f"{len(info['files'])} 个文件，共 {human(info['total'])}"
-       + (f"，下载量 {info['downloads']:,}" if info["downloads"] else "")
-       + (f"（仅 {subdir}/）" if subdir else ""))
+       + (f"，下载量 {info['downloads']:,}" if info["downloads"] else "") + note)
     use_modelscope(repo, info["files"], ms)
     if ms is None and not is_dataset:
         warn("ModelScope 查询失败（已重试 3 次），本次全部走镜像")
@@ -312,6 +382,7 @@ def download(repo: str, dest_root: Path, *, threads: int, jobs: int,
            + ("，sha256 与 HuggingFace 一致" if checked else "（未与 HuggingFace 核对）"))
 
     name = repo.split("/")[-1] + (f"-{subdir.strip('/').replace('/', '-')}" if subdir else "")
+    name += f"-{variant}" if variant else ""      # 同一仓库的不同版本各占一个模型目录
     dest = dest_root / name
 
     # 目标目录里已经有一份完整模型、而远端文件大小对不上时，说明那是**另一个
@@ -422,6 +493,7 @@ def main() -> int:
         epilog="示例：\n"
                "  hfgrab mlx-community/Qwen3.6-35B-A3B-8bit\n"
                "  hfgrab https://hf-mirror.com/Qwen/Qwen3.6-35B-A3B -o ~/models\n"
+               "  hfgrab unsloth/Qwen3.8-27B-GGUF --variant UD-Q4_K_XL\n"
                "  hfgrab openai/gsm8k --dataset",
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("repo", help="仓库 ID，或直接粘贴模型页链接")
@@ -431,6 +503,9 @@ def main() -> int:
     ap.add_argument("--dataset", action="store_true", help="下载数据集而非模型")
     ap.add_argument("--subdir", default="",
                     help="只下仓库里的某个子目录（如 8-bit），落盘时摊平成标准模型目录")
+    ap.add_argument("--variant", default="",
+                    help="GGUF 仓库只下一个量化版本（如 UD-Q4_K_XL）及视觉投影，"
+                         "落盘到 <仓库名>-<版本>/")
     ap.add_argument("--token", default=os.environ.get("HF_TOKEN"),
                     help="HF token（私有仓库或提速，也可用 $HF_TOKEN）")
     ap.add_argument("--stall", type=int, default=120,
@@ -451,7 +526,7 @@ def main() -> int:
         return download(repo, Path(a.output).expanduser().resolve(),
                         threads=a.threads, jobs=a.jobs, is_dataset=a.dataset,
                         token=a.token, stall_limit=a.stall, subdir=a.subdir,
-                        max_restarts=a.max_restarts)
+                        variant=a.variant, max_restarts=a.max_restarts)
     except KeyboardInterrupt:
         print()
         warn("已中断，断点保留，重新运行即可续传")

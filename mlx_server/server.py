@@ -132,9 +132,15 @@ class Handler(BaseHTTPRequestHandler):
         assert ENGINE
         path = self.path.split("?")[0]
         if path == "/health":
-            self._json({"status": "ok" if ENGINE.ready else "standby",
-                        "model": ENGINE.model_id if ENGINE.ready else "",
-                        "error": str(ENGINE._load_error) if ENGINE._load_error else ""})
+            # 端口一启动就监听，模型在后台加载：这期间是 loading，不是 ok
+            ready, loading = ENGINE.ready, ENGINE.loading
+            self._json({"status": "ok" if ready else "loading" if loading else "standby",
+                        "model": ENGINE.model_id if ready else (loading or {}).get("model", ""),
+                        "model_path": ENGINE.model_path if ready else "",
+                        "format": ENGINE.format if ready else "",
+                        "vision": ENGINE.vision if ready else False,
+                        "error": str(ENGINE._load_error) if ENGINE._load_error else "",
+                        "loading": loading, "pending": ENGINE.pending})
         elif path in ("/v1/models", "/api/v0/models", "/models"):
             self._json({"object": "list", "data": [
                 {"id": backend.MODEL_ALIAS, "object": "model", "type": "llm",
@@ -166,8 +172,8 @@ class Handler(BaseHTTPRequestHandler):
             st["log"] = backend.DOWNLOADER.tail_log() if backend.DOWNLOADER else ""
             self._json(st)
         elif path == "/models/available":
-            cur = ENGINE.model_id
-            self._json({"current": cur, "current_path": ENGINE.model_path,
+            self._json({"current": ENGINE.model_id if ENGINE.ready else "",
+                        "current_path": ENGINE.model_path if ENGINE.ready else "",
                         "models": backend.discover_models(backend.MODEL_ROOTS)})
         elif path == "/config":
             self._json(ENGINE.cfg.as_dict())
@@ -214,11 +220,16 @@ class Handler(BaseHTTPRequestHandler):
             # 以及 owner/repo/子目录（仓库把多个量化版本分目录放时只取其一）
             repo, subdir = hub.parse_repo_ref(body.get("repo") or "")
             subdir = body.get("subdir") or subdir
+            # GGUF 仓库一个量化版本一份完整模型（27B 的整仓 472 GB），只下选中的那个
+            variant = body.get("variant") or ""
             if not repo or "/" not in repo:
                 self._json({"ok": False,
                             "error": "需要 owner/name 形式，或直接粘贴模型页链接"}, 400)
                 return
-            self._json(backend.start_download(repo, subdir))
+            if "/" in variant or variant.startswith("."):
+                self._json({"ok": False, "error": f"版本名不对：{variant}"}, 400)
+                return
+            self._json(backend.start_download(repo, subdir, variant))
             return
 
         if path == "/hub/resolve":
@@ -252,11 +263,17 @@ class Handler(BaseHTTPRequestHandler):
                         target, mid = m["path"], want
                         break
             if not target:
-                self._json({"ok": False, "error": "需要 path 或已知的 id"}, 400)
+                self._json({"ok": False, "pending": False, "error": "需要 path 或已知的 id",
+                            "message": "需要 path 或已知的 id",
+                            "model": ENGINE.model_id if ENGINE.ready else ""}, 400)
                 return
             msg = ENGINE.load(target, mid)
-            self._json({"ok": "失败" not in msg and "超时" not in msg,
-                        "message": msg, "model": ENGINE.model_id})
+            # 看结果状态而不是看消息措辞：失败时原模型保持（回滚），ok 为 False；
+            # 草稿在下载、下完自动切换时 pending 为 True
+            want = str(Path(target).expanduser())
+            self._json({"ok": ENGINE.ready and ENGINE.model_path == want,
+                        "pending": bool(ENGINE.pending and ENGINE.pending["path"] == want),
+                        "message": msg, "model": ENGINE.model_id if ENGINE.ready else ""})
             return
 
         self._json({"error": f"未知路径 {path}"}, 404)
@@ -403,8 +420,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     global ENGINE
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", required=True, help="模型目录")
-    ap.add_argument("--model-id", default="local", help="对外暴露的模型名")
+    ap.add_argument("--model", required=True, help="模型目录（MLX 或 GGUF）")
+    ap.add_argument("--model-id", default="local", help="对外显示的模型名，留空或 local 时用目录名")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=1234)
     ap.add_argument("--context-dir", default="", help="完整上下文落盘目录，留空则只存内存")
@@ -413,13 +430,28 @@ def main():
                     help="扫描可切换模型的目录，可重复")
     args = ap.parse_args()
 
+    # 先占住端口再加载模型。端口被占（另一个实例还在跑）时立刻退出并说清楚，
+    # 而不是先花几十秒把模型加载进内存才发现；加载期间管理接口就已可用
+    try:
+        srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    except OSError as e:
+        print(f"[启动] 无法监听 {args.host}:{args.port}（{e.strerror or e}），多半已有一个服务"
+              f"在运行：lsof -nP -iTCP:{args.port} -sTCP:LISTEN 查看。本进程退出，不加载模型",
+              flush=True)
+        raise SystemExit(1)
+
     if args.model_root:
         backend.MODEL_ROOTS[:] = args.model_root
     ctx_dir = Path(args.context_dir).expanduser() if args.context_dir else None
     cache_dir = Path(args.cache_dir).expanduser() if args.cache_dir else None
     backend.DOWNLOADER = hub.Downloader(dest_root=backend.MODEL_ROOTS[0])
     # splash 只在本机回环上监听，端口紧挨着对外端口
-    ENGINE = backend.Backend(args.model, args.model_id, ctx_dir, cache_dir, port=args.port + 1)
+    ENGINE = backend.Backend("", "", ctx_dir, cache_dir, port=args.port + 1)
+    # 状态文件按端口分开：基准、测试实例也是命令行起的，共用一份会把线上服务记的模型覆盖掉
+    state = backend.STATE_DIR / f"state-{args.port}.json"
+    threading.Thread(target=ENGINE.startup, args=(args.model, args.model_id, state),
+                     daemon=True).start()
+    threading.Thread(target=ENGINE.watch, daemon=True).start()
 
     # launchd 停服务发的是 SIGTERM：先让 splash 把前缀缓存写盘再退出，下次启动直接接上
     def _on_term(signum, frame):
@@ -432,8 +464,7 @@ def main():
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
 
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"[就绪] http://{args.host}:{args.port}  模型名={args.model_id}", flush=True)
+    print(f"[就绪] 管理接口 http://{args.host}:{args.port}，模型在后台加载", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
