@@ -12,7 +12,7 @@ npm install -g @deepseek-ai/dsh@latest      # 当前 0.1.0-rc.6
 
 ## 配置
 
-把 `cordis.patch.yml` 放到要用的 profile 下：
+把 `cordis.patch.yml` 放到要用的 profile 下（模板更新后也要重新复制一次）：
 
 ```bash
 cp cordis.patch.yml ~/.dsh/profiles/web/
@@ -29,6 +29,9 @@ profile 之间配置不共享，每个都要放一份。
 - `apiKeyEnv` 填的是**环境变量名**而非密钥本身。缺失时报
   `MISSING_CREDENTIAL`，且在请求时才失败、不在加载时，
   容易误以为配置已生效。
+
+`maxTokens` 设为 32768：实测 4096 时，dsh 一次 Write 大文件的输出会在中途
+被截断，工具参数只剩半截。splash 自带的客户端启动器也用 32K。
 
 ## 使用
 
@@ -53,10 +56,10 @@ dsh 走 OpenAI 兼容协议 `POST {baseURL}/chat/completions`，
 | 工具结果 | tool_result 块 | role:"tool" + tool_call_id |
 | 思考 | —              | 顶层 thinking:{type}     |
 
-服务端 `openai_compat.py` 做双向翻译，两种客户端共用同一套
-前缀缓存、base 预热与回复记忆。
+两种协议都由 splash 原生处理，服务只把 `/chat/completions` 转到 splash 的
+`/v1/chat/completions`，两种客户端共用同一套前缀缓存。
 
 ## 注意
 
-dsh 的系统提示与工具集和 Claude Code 不同，会各占一个缓存槽，
-首次请求需建一次缓存（有 base 时约 40 秒）。16 个槽位足够共存。
+dsh 的系统提示与工具集和 Claude Code 不同，第一次请求要整段冷预填一次
+（耗时按模型不同，见主 README「选模型」），之后命中前缀缓存。

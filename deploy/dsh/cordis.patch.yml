@@ -1,5 +1,5 @@
 # 用户补丁层：在所有 bundle 层之后应用。
-# 这里把 llm-deepseek 指向本机的 MLX 推理服务（Qwen3.8 27B），
+# 这里把 llm-deepseek 指向本机的 Axis Model 服务（推理用 splash，模型在菜单栏切换），
 # 服务同时提供 Anthropic 与 OpenAI 两套协议，dsh 走后者的 /chat/completions。
 - id: llm-deepseek
   config:
@@ -11,12 +11,15 @@
     # 工具调用正确性也不受影响
     thinking: disabled
     reasoningEffort: 'off'
-    maxTokens: 4096
+    # 实测 4096 时 dsh 单次 Write 大文件会被截断成半截工具参数；
+    # splash 自带的客户端启动器也给 32K
+    maxTokens: 32768
     defaultContextWindow: 262144
-    # 默认目录只有 V4 Flash / V4 Pro，必须把本地模型登记进来才可选
+    # 默认目录只有 V4 Flash / V4 Pro，必须把本地模型登记进来才可选。
+    # 服务把任何模型名都路由到当前加载的模型，id 只是 dsh 里的名字
     models:
       - id: qwen38
-        name: Qwen3.8 27B (MLX oQ4, 本地)
-        description: 本机 MLX 推理服务，前缀缓存 + base 预热
+        name: Axis Model (本地)
+        description: 本机 Axis Model 服务，当前在菜单栏选的模型，splash 推理 + 前缀缓存
         contextWindow: 262144
-        maxTokens: 4096
+        maxTokens: 32768
