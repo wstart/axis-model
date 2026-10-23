@@ -11,17 +11,21 @@
              在 launchd 环境下取不到工作目录会直接失败 -->
         <string>/Users/YOUR_USERNAME/.pyenv/versions/3.12.10/bin/python3</string>
         <string>server.py</string>
+        <!-- MLX 模型目录，或 GGUF 模型所在目录 -->
         <string>--model</string>
-        <string>/Users/YOUR_USERNAME/Desktop/model/Qwen3.6-35B-A3B-8bit</string>
+        <string>/Users/YOUR_USERNAME/Desktop/model/Qwen3.8-27B-GGUF-UD-Q4_K_XL</string>
         <string>--model-id</string>
-        <string>qwen36</string>
+        <string>local</string>
         <string>--port</string>
         <string>1234</string>
         <string>--context-dir</string>
-        <string>/Users/YOUR_USERNAME/Library/Logs/QwenToggle/contexts</string>
+        <string>/Users/YOUR_USERNAME/Library/Logs/AxisModel/contexts</string>
         <!-- 前缀缓存存盘，重启后直接接上，省掉几分钟冷启动 -->
         <string>--cache-dir</string>
-        <string>/Users/YOUR_USERNAME/Library/Caches/QwenToggle/prompt-cache</string>
+        <string>/Users/YOUR_USERNAME/Library/Caches/AxisModel/prompt-cache</string>
+        <!-- 扫描可切换模型、下载新模型的目录 -->
+        <string>--model-root</string>
+        <string>/Users/YOUR_USERNAME/Desktop/model</string>
     </array>
 
     <!-- 停止时 splash 要把前缀缓存写盘、释放几十 GB 内存，给足时间 -->
@@ -44,9 +48,9 @@
     <integer>15</integer>
 
     <key>StandardOutPath</key>
-    <string>/Users/YOUR_USERNAME/Library/Logs/QwenToggle/mlxserver.log</string>
+    <string>/Users/YOUR_USERNAME/Library/Logs/AxisModel/server.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/YOUR_USERNAME/Library/Logs/QwenToggle/mlxserver.log</string>
+    <string>/Users/YOUR_USERNAME/Library/Logs/AxisModel/server.log</string>
 
     <key>EnvironmentVariables</key>
     <dict>

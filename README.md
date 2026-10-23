@@ -1,18 +1,20 @@
 # Axis Model
 
-在 Apple Silicon 上跑本地大模型，给 Claude Code 和 dsh 当后端。
+在 Apple Silicon 上跑本地大模型，给 Claude Code、dsh 和其他 OpenAI 兼容客户端
+当后端，也能直接在浏览器里聊天。
 
 推理引擎用 [splash](https://github.com/incoai/splash)（DFlash2 推测解码 + 专用
 Metal 内核 + 前缀缓存），外面一层服务负责固定端口与模型名、模型下载与切换、
-采样默认值、统计与请求上下文留存，再加一个 macOS 菜单栏管理应用。客户端
-配置永远不用改：端口、`axis_model` 别名、dsh 用的路径都固定。
+采样默认值、统计与请求上下文留存、网页聊天，再加一个 macOS 菜单栏管理应用。
+客户端配置永远不用改：端口、`axis_model` 别名、dsh 用的路径都固定。
 
 ```
-Claude Code ──/v1/messages──┐
-                            ├──> Axis 服务 :1234 ──转发──> splash :1235 ──> 本地模型
-dsh ────/chat/completions───┘    （管理 / 统计）            （推理 / 缓存）
-                                       ▲
-                          Axis Model.app（菜单栏）
+Claude Code ───/v1/messages──────────┐
+dsh ───────────/chat/completions─────┤
+OpenAI 客户端 ─/v1/responses 等──────┼──> Axis 服务 :1234 ──转发──> splash :1235 ──> 本地模型
+浏览器 ────────GET /（网页聊天）─────┘    （管理 / 统计）           （推理 / 缓存）
+                                                 ▲
+                                    Axis Model.app（菜单栏）
 ```
 
 ## 实测数据
@@ -33,7 +35,7 @@ dsh ────/chat/completions───┘    （管理 / 统计）          
 
 回放基准每步输出极短，体现不出解码速度，反而放大了新项目首次的劣势
 （原因见下节）。实际用 Claude Code 时一次回复常有几百上千 token，上面那个编码任务
-快 2–4 倍（4 倍那次是相同 prompt、几乎整段命中的最好情况）。
+快 2–4 倍（4 倍那次是相同 prompt、几乎整段命中的最好情况）。27B 的数据见「选模型」。
 
 ## 为什么换成 splash
 
@@ -54,12 +56,18 @@ splash 给每个模型家族配了一个专门训练的 DFlash2 草稿模型（1
 ## 功能
 
 **推理服务**（`mlx_server/`）
-- 推理由 splash 子进程完成，随服务启停；Anthropic Messages + OpenAI/DeepSeek
-  两种协议共用一套缓存，前缀缓存落盘、重启后接上
+- 推理由 splash 子进程完成，随服务启停；Anthropic Messages、OpenAI Chat
+  Completions、OpenAI Responses 三种协议共用一套缓存，前缀缓存落盘、重启后接上
+- 网页聊天也在 :1234 上：浏览器打开 `http://127.0.0.1:1234` 即可
 - 任何 model 名都接受（Claude Code 后台任务会用 haiku 之类的名字），统一路由到当前模型
-- 模型切换不重启服务；缺配套草稿模型时自动下载，下完自动加载
+- 支持 MLX 与 GGUF 两种格式；GGUF 仓库里有多个量化版本时只下选中的那个
+- 模型切换不重启服务，切换失败自动回到原来的模型；缺配套草稿模型时自动下载，
+  下完自动加载；记住上次加载的模型，重启后接着用（命令行 `--model` 改了以命令行为准）
+- 先监听端口、再在后台加载模型，加载期间 `/health` 回 `loading`；推理引擎出故障
+  自动恢复；加载后预热工具定义段，首个带工具的请求更快
 - 采样参数运行时可调，思考模式可开关（客户端没指定时以面板为准）
 - 完整请求上下文留存，可查看客户端实际发了什么、模型回了什么
+- 只接受本机访问，挡住浏览器里的跨站请求（见「安全」）
 
 **菜单栏应用**（`QwenToggle/`，打包为 `Axis Model.app`）
 - 服务启停、模型一键切换（不重启服务）；也可指定任意目录加载，模型不必放在扫描目录内
@@ -68,7 +76,7 @@ splash 给每个模型家族配了一个专门训练的 DFlash2 草稿模型（1
 - 装进 `/Applications`，首次启动自动加入登录项（面板里可关）
 - TPM/RPM、缓存命中率、内存实时显示
 - 粘贴 hf-mirror / ModelScope 模型链接即可下载（aria2c 多线程，支持断点续传；
-  大文件自动走 ModelScope 国内 CDN，见「下载器」）
+  大文件自动走 ModelScope 国内 CDN，见「下载器」）；GGUF 仓库可选其中一个版本
 - 请求上下文查看器、运行日志
 
 ## 安装
@@ -79,18 +87,19 @@ git clone https://github.com/wstart/axis-model && cd axis-model
 ```
 
 脚本会检查环境、装依赖（splash / aria2）、编译菜单栏应用并装进
-`/Applications`、配置开机自启的推理服务并启动。**安装过程不下载模型**：
-没有本地模型时服务以待命模式启动（菜单栏图标黄色），装好后点开
-「模型库」粘贴 hf-mirror 链接下载，或用「从目录加载」指向已有模型
-（64GB+ 推荐 8bit 约 37GB，否则 4bit 约 20GB）。已有服务在跑的话沿用它
-正在用的模型和解释器。
+`/Applications`、配置开机自启的推理服务并启动，最多等 10 分钟到服务就绪
+（待命时打印原因）。**安装过程不下载模型**：没有本地模型时服务以待命模式
+启动（菜单栏图标黄色），装好后点开「模型库」粘贴 `unsloth/Qwen3.8-27B-GGUF`、
+选 `UD-Q4_K_XL`（约 17.6 GB，能看图）下载，或用「从目录加载」指向已有模型。
+已有服务在跑的话沿用它正在用的模型和解释器；沿用不到时优先 27B GGUF，
+splash 不支持的模型会被跳过并说明原因。
 
 要求：**M3 及以上芯片、macOS 26.4+**（splash 的 Metal 内核所需）、Homebrew、
 Python 3.10+（服务只用标准库）、Swift 5.9+（Xcode 命令行工具）。
 
 从旧版（mlx-lm 推理）更新过来的：应用内「更新」拉下代码后服务会进入待命，
 提示未安装 splash。在仓库目录跑一次 `./install.sh` 即可（装 splash、重写服务
-配置，模型与设置都沿用）。
+配置、清掉旧版留在缓存目录里的 `slot-*.safetensors`，模型与设置都沿用）。
 
 卸载：
 
@@ -111,6 +120,12 @@ Python 3.10+（服务只用标准库）、Swift 5.9+（Xcode 命令行工具）�
 
 不会在你不知情时重启服务——更新时机始终由你点击决定。
 
+拉取后、动应用和服务之前，`update.sh` 会检查推理引擎：没装 splash 就
+`brew install incoai/tap/splash`，低于 1.4.0 就 `brew upgrade`；芯片或系统不满足
+（M3+、macOS 26.4+）则不重编译、不重启，正在跑的服务照常可用，并发通知说明
+这台机器用不了新版。注意 `update.sh` 先把自身复制到临时目录再执行，跑的是
+**拉取前**的脚本：从没有这项检查的旧版第一次更新时不会检查，之后的更新才生效。
+
 <details>
 <summary>手动部署（不用脚本）</summary>
 
@@ -121,7 +136,7 @@ cd QwenToggle && ./build.sh /Applications && open "/Applications/Axis Model.app"
 defaults write local.axismodel serverDir -string "$PWD/mlx_server"
 
 cd mlx_server
-python3 server.py --model /path/to/mlx-model --port 1234 \
+python3 server.py --model /path/to/model --port 1234 \
   --cache-dir ~/Library/Caches/AxisModel/prompt-cache \
   --model-root ~/Desktop/model
 ```
@@ -145,24 +160,44 @@ claude
 
 dsh 见 `deploy/dsh/README.md`。
 
+其他 OpenAI 兼容客户端：Base URL 填 `http://127.0.0.1:1234/v1`，模型名
+`axis_model`，API Key 随便填；Chat Completions 与 Responses 两种接口都支持。
+浏览器打开 `http://127.0.0.1:1234` 就是网页聊天。
+
 ## 选模型
 
-splash 只支持它发布了草稿模型的家族（及其微调版），格式为 MLX 量化
+推荐 **Unsloth 的 Qwen3.8-27B GGUF，版本 UD-Q4_K_XL**（约 17.6 GB，带视觉投影，
+能看图）：在「模型库」粘贴 `unsloth/Qwen3.8-27B-GGUF`、选 `UD-Q4_K_XL`，
+落到 `<模型根目录>/Qwen3.8-27B-GGUF-UD-Q4_K_XL/`。内存小于 32 GB 时可在同一
+仓库里选更小的版本。
+
+splash 1.4.0 只支持下面三个家族（及其微调版），按模型配置判定，与仓库名无关。
+格式可以是 GGUF（Unsloth 的 1–8 bit 各版本，含 UD 混合精度），也可以是 MLX 量化
 （affine 2–8bit、mxfp4、nvfp4）。不支持的模型在「从目录加载」时会直接给出原因。
 
-| 家族 | 例子 | 草稿模型 |
-|---|---|---|
-| Qwen3.6-35B-A3B（MoE 激活 3B） | `mlx-community/Qwen3.6-35B-A3B-8bit` | `incoai/Qwen3.6-35B-A3B-DFlash2` |
-| Qwen3.8-27B（dense） | `mlx-community/Qwen3.8-27B-4bit` | `incoai/Qwen3.8-27B-DFlash2` |
-| Qwen3.5-122B-A10B | Ornith-1.5-122B 的 MLX 版 | `incoai/Ornith-1.5-122B-DFlash2` |
+| 家族 | GGUF 例子 | MLX 例子 | 草稿模型 |
+|---|---|---|---|
+| Qwen3.8-27B（dense） | `unsloth/Qwen3.8-27B-GGUF` 选 `UD-Q4_K_XL` | `mlx-community/Qwen3.8-27B-4bit` | `incoai/Qwen3.8-27B-DFlash2` |
+| Qwen3.6-35B-A3B（MoE 激活 3B） | `unsloth/Qwen3.6-35B-A3B-GGUF` | `mlx-community/Qwen3.6-35B-A3B-8bit` | `incoai/Qwen3.6-35B-A3B-DFlash2` |
+| Qwen3.8-Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`（未在本机实测） | — | `incoai/Qwen3.8-Flash-Next-DFlash2` |
 
-草稿模型不用手动下：第一次加载某个家族的模型时服务会自动下载（1–4 GB，放在
-模型目录下），下完自动加载；下载期间正在用的模型照常可用。
+草稿模型不用手动下：第一次加载某个家族的模型时服务会自动下载对应的草稿
+（1–4 GB，放在模型目录下），下完自动加载；下载期间正在用的模型照常可用。
+
+两个常用模型的速度（M3 Max 128GB，实测）：
+
+| 模型 | 冷预填 | 3 万 token 系统提示首次请求 | 解码 |
+|---|---|---|---|
+| Qwen3.6-35B-A3B-8bit（MoE） | 约 1400 tok/s | 约 20 秒 | 约 180 tok/s |
+| Qwen3.8-27B（dense） | 约 300 tok/s | 约 100 秒 | 约 88 tok/s |
+
+冷预填只发生在每个项目的第一次请求，之后命中前缀缓存，只算新增部分。27B 首次
+加载约 90 秒（含 Neural Engine 校准），之后再加载同一模型约 15 秒。
 
 Apple Silicon 的瓶颈是内存带宽，每步只读激活参数，所以 **MoE 远快于同尺寸
 dense**；也别为了速度牺牲量化精度——8bit 比 4bit 在代码任务上强不少
 （HumanEval 相差约 5.5 个点）。mlx-community 的 MLX 转换版多数不带视觉处理器
-配置，服务会按纯文本加载。
+配置，服务会按纯文本加载；GGUF 版靠同目录的 `mmproj-*.gguf` 看图。
 
 已有 bf16 权重的话，本地量化比重新下载快得多（需另装 `pip install mlx-lm`）：
 
@@ -175,26 +210,49 @@ convert(hf_path="path/to/bf16", mlx_path="path/to/8bit", quantize=True, q_bits=8
 ## 接口
 
 ```
+GET  /                     网页聊天
 POST /v1/messages          Anthropic 协议（支持 stream），转发给 splash
 POST /v1/messages/count_tokens
-POST /chat/completions     OpenAI/DeepSeek 协议（dsh 用，支持 stream），转发给 splash
+POST /chat/completions     OpenAI/DeepSeek 协议（dsh 用，支持 stream），转发给 splash；
+                           /v1/chat/completions 同
+POST /v1/responses         OpenAI Responses 协议，转发给 splash
+GET  /v1/models            模型列表（axis_model 与当前模型）
+GET  /health               status：loading=正在加载模型，ok=可用，standby=待命（error 给原因）；
+                           model_path 是当前模型目录，pending 是等草稿下完再加载的模型
 GET  /stats                TPM/RPM、缓存命中率、内存
 GET  /contexts             最近请求；/contexts/<id> 取完整上下文
 GET|POST /config           采样参数
-GET  /models/available     可切换模型；POST /model/switch 切换
+GET  /models/available     可切换模型；POST /model/switch 切换（失败时回到原来的模型）
 POST /model/inspect        检查任意目录能否由 splash 加载（含模型家族）
-POST /hub/resolve          解析粘贴的链接/仓库名，返回体积等信息
-POST /hub/download         下载；/hub/status 查进度；/hub/stop 停止
+POST /hub/resolve          解析粘贴的链接/仓库名，返回体积等信息；GGUF 仓库另给 variants（各版本）
+POST /hub/download         下载；GGUF 仓库用 variant 选版本，落到 <模型根目录>/<仓库名>-<版本名>/；
+                           /hub/status 查进度；/hub/stop 停止
 ```
+
+## 安全
+
+服务只监听 127.0.0.1，但浏览器里的任何网页都能向本机端口发请求，所以另外：
+
+- 只接受 Host 为本机（127.0.0.1、localhost）的请求：挡住 DNS 重绑定，即恶意
+  网站把自己的域名解析到 127.0.0.1 后读写本机服务
+- 带 Origin 且不是本机页面的请求一律拒绝：外站网页调不了下载、切换模型、读请求
+  上下文等接口
+- POST 必须是 JSON（`Content-Type: application/json`）：表单这类跨站「简单请求」
+  不经 CORS 预检，要求 JSON 就堵上了这条路
+
+Claude Code、dsh 等客户端不带 Origin，不受影响；用 curl 发 POST 时记得带
+`-H 'Content-Type: application/json'`。
 
 ## 已知限制
 
 - 需要 M3 及以上芯片、macOS 26.4+；M1/M2 用不了 splash
-- 每个项目第一次请求、项目里第一个新会话比旧版慢（见「为什么换成 splash」）
-- MoE 模型上 splash 按耗时动态决定每轮校验几个草稿 token，同一贪心请求
-  每次输出可能不同；`bench/` 的逐字参考输出是旧版 mlx-lm 生成的，不能直接
-  用来校验新版
-- 只扫描、下载 MLX 格式；splash 本身支持的 GGUF 暂不支持
+- splash 1.4.0 只支持 Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.8-Flash-Next 三个家族
+  （见「选模型」）
+- 每个项目第一次请求、项目里第一个新会话比旧版慢（见「为什么换成 splash」）；
+  27B dense 冷预填只有约 300 tok/s，这一步要等一两分钟，更在意速度可换 35B MoE
+- MoE 模型上 splash 默认按耗时决定每轮校验几个草稿 token，同一贪心请求每次输出
+  可能不同（`--verify-rows all` 可固定，`bench/` 就这样跑）；并发请求时 splash 的
+  批处理会改变数值，贪心输出也不保证逐字一致
 - 不做站内搜索：hf-mirror 对 `/api/*` 只回 308 重定向、并不真正承载查询。
   改为在镜像站上自行搜索，把链接粘贴进「模型库」窗口即可下载
 

@@ -17,6 +17,8 @@ ok()   { printf "  ${GREEN}✓${NC} %s\n" "$1"; }
 warn() { printf "  ${YELLOW}!${NC} %s\n" "$1"; }
 die()  { printf "  ${RED}✗ %s${NC}\n" "$1"; exit 1; }
 dim()  { printf "  ${DIM}%s${NC}\n" "$1"; }
+# 取 JSON 里的一个字段（嵌套写 a.b），取不到为空。plutil 是系统自带的，不依赖 Python
+jget() { printf '%s' "$1" | plutil -extract "$2" raw -o - - 2>/dev/null || true; }
 
 # ---------- 1. 环境检查 ----------
 say "检查运行环境"
@@ -105,16 +107,32 @@ mkdir -p "$MODEL_ROOT"
 # ---------- 3. 选模型 ----------
 say "准备模型"
 
+# 目录里的模型能否交给 splash 加载：GGUF（根目录下有名字不含 mmproj 的 *.gguf；mmproj
+# 是视觉投影，只是附件），或过得了 splash 自己 model-check 的 MLX 模型。下载中的、
+# 草稿（只给主模型配对用）、MTP 头（能过 model-check，却不能单独加载）都不算。
+# MLX 模型不受支持时把 splash 给的原因打到 stderr，免得用户纳闷自己的模型去哪了
+is_model() {
+    local d="$1" g c err
+    ls "$d"/*.aria2 >/dev/null 2>&1 && return 1
+    for g in "$d"/*.gguf; do
+        [[ -f "$g" ]] || continue
+        [[ "$(basename "$g" | tr '[:upper:]' '[:lower:]')" == *mmproj* ]] || return 0
+    done
+    c="$d/config.json"
+    [[ -f "$c" ]] && ls "$d"/*.safetensors >/dev/null 2>&1 || return 1
+    grep -q dflash_config "$c" && return 1
+    grep -qE '"model_type"[[:space:]]*:[[:space:]]*"[^"]*_mtp"' "$c" && return 1
+    err="$("$SPLASH_ENGINE" model-check mlx-affine none "$c" 2>&1 >/dev/null)" && return 0
+    printf "  ${DIM}跳过 %s：splash 不支持（%s）${NC}\n" "$(basename "$d")" "${err#error: }" >&2
+    return 1
+}
+
 find_models() {
-    find "$MODEL_ROOT" -maxdepth 2 -name config.json -not -path "*/.*" 2>/dev/null \
-        | while read -r c; do
-            d="$(dirname "$c")"
-            ls "$d"/*.safetensors >/dev/null 2>&1 || continue
-            ls "$d"/*.aria2 >/dev/null 2>&1 && continue
-            # splash 的草稿模型只配对用，不能单独加载
-            grep -q dflash_config "$c" && continue
-            echo "$d"
-        done
+    local d
+    for d in "$MODEL_ROOT"/*/; do
+        d="${d%/}"
+        if is_model "$d"; then echo "$d"; fi
+    done
 }
 
 MODEL_PATH=""
@@ -127,28 +145,40 @@ if (( ${#FOUND[@]} > 0 )); then
     for m in "${FOUND[@]}"; do
         dim "$(basename "$m")  ($(du -sh "$m" 2>/dev/null | cut -f1))"
     done
-    MODEL_PATH="${FOUND[0]}"
     # 已有服务在跑的话沿用它正在用的模型，重装/迁移不该悄悄换模型
+    PREV=""
     if [[ -f "$PLIST_PATH" ]]; then
         # 按参数位置取 --model 的下一个参数。不能按行 grep：本脚本写的 plist 把参数名和
         # 值放在同一行，按「下一行」取会取到 --model-id 的值，悄悄换成列表里第一个模型
         PREV="$("$PY" -c 'import plistlib, sys
 a = plistlib.load(open(sys.argv[1], "rb"))["ProgramArguments"]
 print(a[a.index("--model") + 1])' "$PLIST_PATH" 2>/dev/null || true)"
-        [[ -n "$PREV" && -f "$PREV/config.json" ]] && MODEL_PATH="$PREV"
+    fi
+    if [[ -n "$PREV" ]] && is_model "$PREV" 2>/dev/null; then
+        MODEL_PATH="$PREV"
+    else
+        # 沿用不到时：优先 GGUF 版 Qwen3.8-27B（能看图），再退到列表里第一个
+        MODEL_PATH="${FOUND[0]}"
+        for m in "${FOUND[@]}"; do
+            if [[ "$(basename "$m")" == *Qwen3.8-27B* ]] && ls "$m"/*.gguf >/dev/null 2>&1; then
+                MODEL_PATH="$m"
+                break
+            fi
+        done
+        if [[ -n "$PREV" && "$PREV" != *PLACEHOLDER* ]]; then
+            warn "服务原来用的 $(basename "$PREV") 现在加载不了（已删除或 splash 不支持），改用默认模型"
+        fi
     fi
     ok "默认使用：$(basename "$MODEL_PATH")（可在菜单栏切换）"
 else
     # 不在安装时下载：几十 GB 的下载不该卡在安装流程里，选哪个模型也该由
     # 用户自己定。服务以待命模式启动，装好后在应用「模型库」里粘贴链接下载，
     # 或用「从目录加载」指向已有的模型。
-    if (( MEM_GB >= 64 )); then
-        SUGGEST="mlx-community/Qwen3.6-35B-A3B-8bit（约 37 GB，MoE 最快）"
-    else
-        SUGGEST="mlx-community/Qwen3.6-35B-A3B-4bit（约 20 GB）"
-    fi
     warn "未发现本地模型，将以待命模式启动"
-    dim "装好后在菜单栏「模型库」里下载，按你的内存推荐：$SUGGEST"
+    dim "装好后在菜单栏「模型库」粘贴 unsloth/Qwen3.8-27B-GGUF，选 UD-Q4_K_XL（约 17.6 GB，能看图）"
+    if (( MEM_GB < 32 )); then
+        dim "内存只有 ${MEM_GB} GB，可在同一仓库里选更小的版本"
+    fi
     dim "首次加载时会自动下载配套的草稿模型（1–4 GB），splash 靠它提速"
     MODEL_PATH="$MODEL_ROOT/PLACEHOLDER"
 fi
@@ -176,7 +206,25 @@ mkdir -p "$HOME/Library/LaunchAgents" \
          "$HOME/Library/Logs/AxisModel/contexts" \
          "$HOME/Library/Caches/AxisModel/prompt-cache"
 
+OLD_PID="$(launchctl list 2>/dev/null | awk -v l="$PLIST_LABEL" '$3 == l && $1 ~ /^[0-9]+$/ {print $1}' || true)"
 launchctl unload "$PLIST_PATH" 2>/dev/null || true
+# launchctl 不保证等旧进程退出。它要先把前缀缓存写盘（几秒到几十秒），这期间还占着
+# 端口、/health 还会应答，下面的就绪检查会把它当成新服务
+if [[ -n "$OLD_PID" ]]; then
+    for i in $(seq 1 60); do kill -0 "$OLD_PID" 2>/dev/null || break; sleep 1; done
+fi
+
+# 旧版（mlx-lm）的前缀缓存 slot-*.safetensors 还留在缓存目录里：splash 只管自己那些
+# 32 位十六进制命名的子目录，不会清它们，一攒就是好几 GB。只删这一种文件
+OLD_SLOTS=()
+for f in "$HOME/Library/Caches/AxisModel/prompt-cache"/slot-*.safetensors; do
+    if [[ -f "$f" ]]; then OLD_SLOTS+=("$f"); fi
+done
+if (( ${#OLD_SLOTS[@]} > 0 )); then
+    FREED="$(du -ch "${OLD_SLOTS[@]}" | tail -1 | cut -f1)"
+    rm -f "${OLD_SLOTS[@]}"
+    ok "清理旧版前缀缓存 ${#OLD_SLOTS[@]} 个文件，释放 ${FREED}"
+fi
 
 cat > "$PLIST_PATH" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -227,22 +275,30 @@ launchctl load "$PLIST_PATH"
 if [[ "$MODEL_PATH" == *PLACEHOLDER* ]]; then
     dim "以待命模式启动（还没有模型）…"
 else
-    dim "加载模型中…"
+    dim "加载模型中…（27B 首次加载约 90 秒，之后约 15 秒）"
 fi
-for i in $(seq 1 60); do
-    HEALTH=$(curl -s --max-time 3 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)
-    if [[ -n "$HEALTH" ]]; then
-        if [[ "$HEALTH" == *standby* ]]; then
-            ok "服务已就绪（待命中）→ http://127.0.0.1:$PORT"
-            warn "还没有模型，在菜单栏「模型库」下载一个即可开始用"
-        else
-            ok "推理服务就绪 → http://127.0.0.1:$PORT"
-        fi
-        break
-    fi
+# 以 /health 的 status 为准：ok=模型已加载，standby=待命（error 说明原因）。服务先监听
+# 端口再在后台加载模型，期间回 loading，接着等；首次加载可能要几分钟，最多等 10 分钟
+DEADLINE=$(( SECONDS + 600 ))
+STATUS=""
+while (( SECONDS < DEADLINE )); do
+    HEALTH="$(curl -s --max-time 3 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)"
+    STATUS="$(jget "$HEALTH" status)"
+    [[ "$STATUS" == ok || "$STATUS" == standby ]] && break
     sleep 2
-    (( i == 60 )) && warn "启动超时，看日志：tail -f ~/Library/Logs/AxisModel/server.log"
 done
+case "$STATUS" in
+    ok)
+        LOADED="$(jget "$HEALTH" model_path)"; LOADED="${LOADED##*/}"
+        ok "推理服务就绪${LOADED:+（${LOADED}）} → http://127.0.0.1:$PORT" ;;
+    standby)
+        # 待命不一定是没模型：模型不受支持、splash 没装好、在等草稿下载都会待命
+        ERR="$(jget "$HEALTH" error)"
+        ok "服务已就绪（待命中）→ http://127.0.0.1:$PORT"
+        warn "${ERR:-还没有模型，在菜单栏「模型库」下载一个即可开始用}" ;;
+    *)
+        warn "10 分钟内没有就绪${STATUS:+（状态 ${STATUS}）}，看日志：tail -f ~/Library/Logs/AxisModel/server.log" ;;
+esac
 
 open "$APP_DEST/$APP_NAME.app" 2>/dev/null && ok "菜单栏应用已启动"
 
@@ -266,7 +322,8 @@ $(printf "${GREEN}${BOLD}安装完成${NC}")
   $(printf "${DIM}卸载：./uninstall.sh${NC}")
 
   没有模型时服务处于待命（图标黄色），先去「模型库」下载一个或「从目录加载」。
-  首次请求要预填整段系统提示（3 万 token 约 20 秒），之后同一目录每次不到 1 秒。
+  首次请求要预填整段系统提示（3 万 token：35B MoE 约 20 秒，27B 约 100 秒），
+  之后同一目录每次不到 1 秒。
   每个模型家族第一次加载时会自动下载配套的草稿模型（1–4 GB）。
 
 DONE
