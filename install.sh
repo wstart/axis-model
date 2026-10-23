@@ -105,16 +105,32 @@ mkdir -p "$MODEL_ROOT"
 # ---------- 3. 选模型 ----------
 say "准备模型"
 
+# 目录里的模型能否交给 splash 加载：GGUF（根目录下有名字不含 mmproj 的 *.gguf；mmproj
+# 是视觉投影，只是附件），或过得了 splash 自己 model-check 的 MLX 模型。下载中的、
+# 草稿（只给主模型配对用）、MTP 头（能过 model-check，却不能单独加载）都不算。
+# MLX 模型不受支持时把 splash 给的原因打到 stderr，免得用户纳闷自己的模型去哪了
+is_model() {
+    local d="$1" g c err
+    ls "$d"/*.aria2 >/dev/null 2>&1 && return 1
+    for g in "$d"/*.gguf; do
+        [[ -f "$g" ]] || continue
+        [[ "$(basename "$g" | tr '[:upper:]' '[:lower:]')" == *mmproj* ]] || return 0
+    done
+    c="$d/config.json"
+    [[ -f "$c" ]] && ls "$d"/*.safetensors >/dev/null 2>&1 || return 1
+    grep -q dflash_config "$c" && return 1
+    grep -qE '"model_type"[[:space:]]*:[[:space:]]*"[^"]*_mtp"' "$c" && return 1
+    err="$("$SPLASH_ENGINE" model-check mlx-affine none "$c" 2>&1 >/dev/null)" && return 0
+    printf "  ${DIM}跳过 %s：splash 不支持（%s）${NC}\n" "$(basename "$d")" "${err#error: }" >&2
+    return 1
+}
+
 find_models() {
-    find "$MODEL_ROOT" -maxdepth 2 -name config.json -not -path "*/.*" 2>/dev/null \
-        | while read -r c; do
-            d="$(dirname "$c")"
-            ls "$d"/*.safetensors >/dev/null 2>&1 || continue
-            ls "$d"/*.aria2 >/dev/null 2>&1 && continue
-            # splash 的草稿模型只配对用，不能单独加载
-            grep -q dflash_config "$c" && continue
-            echo "$d"
-        done
+    local d
+    for d in "$MODEL_ROOT"/*/; do
+        d="${d%/}"
+        if is_model "$d"; then echo "$d"; fi
+    done
 }
 
 MODEL_PATH=""
@@ -127,28 +143,40 @@ if (( ${#FOUND[@]} > 0 )); then
     for m in "${FOUND[@]}"; do
         dim "$(basename "$m")  ($(du -sh "$m" 2>/dev/null | cut -f1))"
     done
-    MODEL_PATH="${FOUND[0]}"
     # 已有服务在跑的话沿用它正在用的模型，重装/迁移不该悄悄换模型
+    PREV=""
     if [[ -f "$PLIST_PATH" ]]; then
         # 按参数位置取 --model 的下一个参数。不能按行 grep：本脚本写的 plist 把参数名和
         # 值放在同一行，按「下一行」取会取到 --model-id 的值，悄悄换成列表里第一个模型
         PREV="$("$PY" -c 'import plistlib, sys
 a = plistlib.load(open(sys.argv[1], "rb"))["ProgramArguments"]
 print(a[a.index("--model") + 1])' "$PLIST_PATH" 2>/dev/null || true)"
-        [[ -n "$PREV" && -f "$PREV/config.json" ]] && MODEL_PATH="$PREV"
+    fi
+    if [[ -n "$PREV" ]] && is_model "$PREV" 2>/dev/null; then
+        MODEL_PATH="$PREV"
+    else
+        # 沿用不到时：优先 GGUF 版 Qwen3.8-27B（能看图），再退到列表里第一个
+        MODEL_PATH="${FOUND[0]}"
+        for m in "${FOUND[@]}"; do
+            if [[ "$(basename "$m")" == *Qwen3.8-27B* ]] && ls "$m"/*.gguf >/dev/null 2>&1; then
+                MODEL_PATH="$m"
+                break
+            fi
+        done
+        if [[ -n "$PREV" && "$PREV" != *PLACEHOLDER* ]]; then
+            warn "服务原来用的 $(basename "$PREV") 现在加载不了（已删除或 splash 不支持），改用默认模型"
+        fi
     fi
     ok "默认使用：$(basename "$MODEL_PATH")（可在菜单栏切换）"
 else
     # 不在安装时下载：几十 GB 的下载不该卡在安装流程里，选哪个模型也该由
     # 用户自己定。服务以待命模式启动，装好后在应用「模型库」里粘贴链接下载，
     # 或用「从目录加载」指向已有的模型。
-    if (( MEM_GB >= 64 )); then
-        SUGGEST="mlx-community/Qwen3.6-35B-A3B-8bit（约 37 GB，MoE 最快）"
-    else
-        SUGGEST="mlx-community/Qwen3.6-35B-A3B-4bit（约 20 GB）"
-    fi
     warn "未发现本地模型，将以待命模式启动"
-    dim "装好后在菜单栏「模型库」里下载，按你的内存推荐：$SUGGEST"
+    dim "装好后在菜单栏「模型库」粘贴 unsloth/Qwen3.8-27B-GGUF，选 UD-Q4_K_XL（约 17.6 GB，能看图）"
+    if (( MEM_GB < 32 )); then
+        dim "内存只有 ${MEM_GB} GB，可在同一仓库里选更小的版本"
+    fi
     dim "首次加载时会自动下载配套的草稿模型（1–4 GB），splash 靠它提速"
     MODEL_PATH="$MODEL_ROOT/PLACEHOLDER"
 fi
@@ -266,7 +294,8 @@ $(printf "${GREEN}${BOLD}安装完成${NC}")
   $(printf "${DIM}卸载：./uninstall.sh${NC}")
 
   没有模型时服务处于待命（图标黄色），先去「模型库」下载一个或「从目录加载」。
-  首次请求要预填整段系统提示（3 万 token 约 20 秒），之后同一目录每次不到 1 秒。
+  首次请求要预填整段系统提示（3 万 token：35B MoE 约 20 秒，27B 约 100 秒），
+  之后同一目录每次不到 1 秒。
   每个模型家族第一次加载时会自动下载配套的草稿模型（1–4 GB）。
 
 DONE
