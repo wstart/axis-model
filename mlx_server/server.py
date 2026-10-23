@@ -11,6 +11,9 @@ splash 负责推理本身（DFlash2 推测解码、前缀缓存、Anthropic / Op
 运行时接口：
   POST /v1/messages        Anthropic 协议（支持 stream），转发给 splash
   POST /chat/completions   OpenAI/DeepSeek 协议（dsh 用），转发给 splash
+  POST /v1/responses       OpenAI Responses 协议（Codex 用），转发给 splash；
+                           GET/DELETE /v1/responses/<id> 取、删 splash 存下的结果
+  GET  /                   网页聊天（splash 自带的页面，对话经本服务转发）
   GET  /v1/models          模型列表
   GET  /stats              TPM / RPM / 缓存命中率 / 内存
   GET  /contexts           最近请求摘要
@@ -26,6 +29,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -46,31 +50,55 @@ import proxy
 
 # ---------------- 内存统计 ----------------
 
-def memory_stats() -> dict[str, Any]:
+def memory_stats(st: dict[str, Any] | None) -> dict[str, Any]:
     """splash 的 Metal 分配不计入系统 wired，只能读它 /status 里的计数。
-    键名沿用 mlx_*，菜单栏应用按这些名字解析。
+    键名沿用 mlx_*，菜单栏应用按这些名字解析。单位 GiB（2^30 字节），与
+    「128 GB 内存」的标称、活动监视器的读数一致。
 
     - active：splash 当前持有的 Metal 内存（模型权重 + 草稿 + KV cache）
     - peak  ：历史峰值，用来判断是否接近内存上限
     """
     out: dict[str, Any] = {}
-    st = ENGINE.splash.status() if ENGINE else None
     m = (st or {}).get("memory_actual") or {}
     if m:
-        out["mlx_active_gb"] = round(m.get("current_bytes", 0) / 1e9, 2)
-        out["mlx_peak_gb"] = round(m.get("peak_bytes", 0) / 1e9, 2)
+        out["mlx_active_gb"] = round(m.get("current_bytes", 0) / 2**30, 2)
+        out["mlx_peak_gb"] = round(m.get("peak_bytes", 0) / 2**30, 2)
     try:
         out["system_total_gb"] = round(os.sysconf("SC_PAGE_SIZE")
-                                       * os.sysconf("SC_PHYS_PAGES") / 1e9, 1)
+                                       * os.sysconf("SC_PHYS_PAGES") / 2**30, 1)
     except Exception:
         pass
     return out
+
+
+def engine_stats(st: dict[str, Any] | None) -> dict[str, Any]:
+    """splash 当前在忙什么、能接多长的上下文、机器热不热。splash 不可用时为空值。"""
+    st = st or {}
+    return {
+        "context_limit": st.get("maximum_context_tokens"),
+        "active": [{"phase": r.get("phase"),
+                    "prompt_tokens": r.get("prompt_tokens"),
+                    "prompt_processed": r.get("prompt_processed"),
+                    "generated": r.get("generated_tokens"),
+                    "age_s": round((r.get("age_ms") or 0) / 1000, 1)}
+                   for r in st.get("active_requests") or []],
+        "thermal_state": st.get("thermal_state"),
+        "memory_pressure": st.get("memory_pressure"),
+    }
 
 
 
 # ---------------- HTTP ----------------
 
 ENGINE: backend.Backend | None = None
+# 只服务本机：Host 必须是这几个名字之一（端口为本服务端口或省略）
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+# splash 自带的网页聊天：页面与它引用的图标、静态资源原样取自 splash。
+# 资源名只认单段文件名，免得 ../ 之类的写法借道读到 splash 的其他接口
+CHAT_PAGE = ("/", "/favicon.ico")
+CHAT_ASSET = re.compile(r"/chat-assets/\w[\w.-]*")
+# splash 存下的 Responses 结果（previous_response_id 接着用的那些）
+RESPONSE_ID = re.compile(r"/v1/responses/[\w-]+")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -117,6 +145,39 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"%X\r\n%s\r\n" % (len(data), data))
         self.wfile.flush()
 
+    def _refused(self, path: str) -> bool:
+        """拒绝本机程序以外的访问，已回错误时返回 True。本服务没有鉴权，防的是网页：
+
+        - Host 必须是本机名：网页把自己的域名重绑到 127.0.0.1（DNS 重绑定）后，
+          浏览器发来的 Host 仍是那个域名，靠这一条挡住它读 /contexts 等
+        - 带 Origin 的只认本服务自己的页面（网页聊天）：别的网页跨站发请求，
+          浏览器都会带上它的 Origin
+        - POST 必须是 application/json：网页不经预检就能跨站发出的 POST 只能是
+          text/plain、表单这几种类型，挡住它切模型、触发下载
+        """
+        port = self.server.server_address[1]
+        hosts = self.headers.get_all("Host") or []
+        host = hosts[0].strip().lower() if len(hosts) == 1 else ""
+        name, sep, p = host.rpartition(":")
+        if not (host in LOCAL_HOSTS or (sep and name in LOCAL_HOSTS and p == str(port))):
+            self._error(path, 403, "permission_error",
+                        f"拒绝访问：Host「{', '.join(hosts) or '缺失'}」不是本机地址，"
+                        f"本服务只接受 127.0.0.1、localhost 或 [::1]（端口 {port}）")
+            return True
+        origins = self.headers.get_all("Origin") or []
+        if origins and (len(origins) > 1 or origins[0].strip().lower() not in (
+                f"http://127.0.0.1:{port}", f"http://localhost:{port}")):
+            self._error(path, 403, "permission_error",
+                        f"拒绝访问：不接受来自 {', '.join(origins)} 的网页请求，"
+                        f"只接受本服务自己的页面（http://127.0.0.1:{port}）")
+            return True
+        ctype = (self.headers.get("Content-Type") or "").strip()
+        if self.command == "POST" and not ctype.lower().startswith("application/json"):
+            self._error(path, 415, "invalid_request_error",
+                        f"POST 请求的 Content-Type 必须是 application/json（收到：{ctype or '无'}）")
+            return True
+        return False
+
     def _client_gone(self) -> bool:
         """客户端是否已断开。响应写完之前客户端不会再发数据，
         所以连接变得可读只可能是对端关闭（读到 EOF 或被重置）。"""
@@ -131,6 +192,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         assert ENGINE
         path = self.path.split("?")[0]
+        if self._refused(path):
+            return
         if path == "/health":
             # 端口一启动就监听，模型在后台加载：这期间是 loading，不是 ok
             ready, loading = ENGINE.ready, ENGINE.loading
@@ -142,17 +205,25 @@ class Handler(BaseHTTPRequestHandler):
                         "error": str(ENGINE._load_error) if ENGINE._load_error else "",
                         "loading": loading, "pending": ENGINE.pending})
         elif path in ("/v1/models", "/api/v0/models", "/models"):
+            # 网页聊天按 input_modalities 决定给不给上传图片
+            vision = getattr(ENGINE, "vision", True)
+            modal = {"vision": vision,
+                     "input_modalities": ["text", "image", "pdf"] if vision else ["text"]}
             self._json({"object": "list", "data": [
                 {"id": backend.MODEL_ALIAS, "object": "model", "type": "llm",
                  "state": "loaded", "owned_by": "splash",
-                 "backing_model": ENGINE.model_id},
+                 "backing_model": ENGINE.model_id, **modal},
                 {"id": ENGINE.model_id, "object": "model", "type": "llm",
-                 "state": "loaded", "owned_by": "splash"},
+                 "state": "loaded", "owned_by": "splash", **modal},
             ]})
+        elif path in CHAT_PAGE or CHAT_ASSET.fullmatch(path) or RESPONSE_ID.fullmatch(path):
+            self._passthrough("GET", path)
         elif path == "/stats":
+            st = ENGINE.splash.status()     # 内存与运行状态取自同一次 /status
             s = ENGINE.stats.snapshot()
             s["model"] = ENGINE.model_id
-            s.update(memory_stats())
+            s.update(memory_stats(st))
+            s.update(engine_stats(st))
             self._json(s)
         elif path == "/hub/search":
             from urllib.parse import parse_qs, urlparse
@@ -189,7 +260,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         assert ENGINE
         path = self.path.split("?")[0]
+        # 先把请求体读完再检查：拒绝后连接还要接着用，不能把没读的字节留在上面
         body = self._body()
+        if self._refused(path):
+            return
 
         if path in proxy.FORWARD:
             # 待命模式下推理接口一律 503，管理接口（下载、切换模型）照常
@@ -278,11 +352,40 @@ class Handler(BaseHTTPRequestHandler):
 
         self._json({"error": f"未知路径 {path}"}, 404)
 
+    def do_DELETE(self):
+        assert ENGINE
+        path = self.path.split("?")[0]
+        if self._refused(path):
+            return
+        if RESPONSE_ID.fullmatch(path):
+            self._passthrough("DELETE", path)
+        else:
+            self._json({"error": f"未知路径 {path}"}, 404)
+
     # -- 转发 --
 
-    def _upstream(self, path: str, body: dict[str, Any]
+    def _passthrough(self, method: str, path: str):
+        """原样取自 splash，状态码与 Content-Type 照搬（网页聊天页与静态资源等）。"""
+        assert ENGINE
+        conn = http.client.HTTPConnection("127.0.0.1", ENGINE.splash.port, timeout=30)
+        try:
+            conn.request(method, path)
+            resp = conn.getresponse()
+            data = resp.read()
+        except (OSError, http.client.HTTPException) as e:
+            self._error(path, 503, "overloaded_error", f"推理引擎不可用：{e}")
+            return
+        finally:
+            conn.close()
+        self.send_response(resp.status)
+        self.send_header("Content-Type", resp.getheader("Content-Type") or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _upstream(self, upath: str, body: dict[str, Any]
                   ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
-        """把请求发给 splash，等到响应头。
+        """把请求发给 splash 的 upath，等到响应头。
 
         非流式请求要等整段生成完才有响应头。等待期间探测客户端是否断开：
         客户端超时放弃后若不掐断，splash 会一直生成到 max_tokens，后面的
@@ -294,7 +397,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def _run():
             try:
-                conn.request("POST", proxy.FORWARD[path], json.dumps(body).encode(),
+                conn.request("POST", upath, json.dumps(body).encode(),
                              {"Content-Type": "application/json"})
                 holder["r"] = conn.getresponse()
             except Exception as e:      # noqa: BLE001
@@ -316,12 +419,72 @@ class Handler(BaseHTTPRequestHandler):
             raise holder["e"]
         return conn, holder["r"]
 
+    def _warmup(self, upath: str, body: dict[str, Any]) -> dict[str, int]:
+        """工具段预热。返回的字典在预热做完后记下它实际预填的 token 数（算预填速度用）。
+
+        Qwen 模板先渲染 tools（同一个客户端的工具跨项目相同），再接 system（里面有随
+        项目、会话变的路径）。splash 只在「生成提示之前最后一个完整 32 token 页」、只留
+        最后一个的滚动检查点（每 4096 token）和并发请求的分叉处存可复用的状态，新项目的
+        首个请求在 system 里与已缓存的会话分叉时，分叉点之前往往没有状态可接，只能从头
+        预填（27B 上 1.4 万 token 实测 48 秒）。
+
+        这组工具在当前模型下第一次出现时，另发一个只带工具的极短请求，与真实请求同时进
+        splash：两者正好在工具段末尾分叉，splash 在那里存下状态，此后每个新项目的首个
+        请求都从工具段末尾接着算（实测 48 → 19 秒）。不先等预热做完：那样预热自己的复用点
+        约有四分之一的概率落在工具段末尾之后，真实请求只能从更早的滚动检查点接着算，
+        这一次反而慢 20%–30%；同时发出时 splash 按两者共享的前缀安排状态，没有这个问题。
+        客户端中途断开只取消真实请求，预热照常做完，留给下一次。
+
+        代价：splash 不在离已有状态不足 2048 token 处再存状态，所以第三个起的新项目也从
+        工具段末尾算，而不是从前两个项目在 system 里的分叉处（27B 上多算几百 token，
+        约 2.5 秒）。
+        """
+        done: dict[str, int] = {}
+        key = proxy.claim_warmup(upath, body, getattr(ENGINE, "generation", 0))
+        if not key:
+            return done
+        wbody = proxy.warmup_body(upath, body)
+        port = ENGINE.splash.port
+
+        def run():
+            t = time.time()
+            conn = http.client.HTTPConnection("127.0.0.1", port)
+            try:
+                conn.request("POST", upath, json.dumps(wbody).encode(),
+                             {"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                data = resp.read()
+            except (OSError, http.client.HTTPException) as e:
+                proxy.release_warmup(key)       # 没做成，下次同一组工具再试
+                print(f"[预热] 失败：{e}", flush=True)
+                return
+            finally:
+                conn.close()
+            if resp.status != 200:
+                proxy.release_warmup(key)
+                print(f"[预热] 失败：HTTP {resp.status} {data[:300]!r}", flush=True)
+                return
+            tap = proxy.Tap()
+            try:
+                tap.event(json.loads(data))
+            except ValueError:
+                pass
+            done["prefilled"] = tap.in_tok - tap.cached
+            print(f"[预热] {len(wbody['tools'])} 个工具：in={tap.in_tok} (缓存{tap.cached}) "
+                  f"{time.time() - t:.1f}s", flush=True)
+
+        threading.Thread(target=run, daemon=True).start()
+        time.sleep(0.05)        # 让预热先进 splash，真实请求随后到，接它在分叉处留下的状态
+        return done
+
     def _proxy(self, path: str, body: dict[str, Any]):
         assert ENGINE
         t0 = time.time()
-        proxy.prepare_body(body, ENGINE.cfg, path)
+        proxy.prepare_body(body, ENGINE.cfg, path, vision=getattr(ENGINE, "vision", True))
+        upath = proxy.FORWARD[path]
+        warm = self._warmup(upath, body)
         try:
-            conn, resp = self._upstream(path, body)
+            conn, resp = self._upstream(upath, body)
         except BrokenPipeError:
             raise
         except (OSError, http.client.HTTPException) as e:
@@ -364,6 +527,12 @@ class Handler(BaseHTTPRequestHandler):
                             event = "event: error\ndata: " + json.dumps(
                                 {"type": "error", "error": {"type": "api_error", "message": msg}},
                                 ensure_ascii=False)
+                        elif path == "/v1/responses":
+                            event = "event: response.failed\ndata: " + json.dumps(
+                                {"type": "response.failed", "response": {
+                                    "status": "failed",
+                                    "error": {"code": "server_error", "message": msg}}},
+                                ensure_ascii=False)
                         else:
                             event = "data: " + json.dumps(
                                 {"error": {"message": msg, "type": "server_error"}},
@@ -387,34 +556,45 @@ class Handler(BaseHTTPRequestHandler):
         if resp.status != 200 or broken or path.endswith("/count_tokens"):
             return
         elapsed = time.time() - t0
-        ENGINE.stats.record(tap.in_tok, tap.out_tok, tap.cached)
-        last_user = next((m for m in reversed(body.get("messages") or [])
-                          if m.get("role") == "user"), {})
-        content = last_user.get("content")
-        if isinstance(content, list):
-            content = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
+        # 首字耗时只有流式量得到；解码速度按首字之后的时间算，不掺预填与排队
+        stream = bool(body.get("stream"))
+        ttft = round(tap.first - t0, 2) if stream and tap.first else None
+        decode_s = t0 + elapsed - tap.first if ttft is not None and tap.out_tok > 1 else 0.0
+        decode_tps = round(tap.out_tok / decode_s, 1) if decode_s > 0 else None
+        # 首字耗时里含着预热的预填（真实请求等它算完工具段），预热算的 token 也要计入，
+        # 否则预填速度被拉低
+        ENGINE.stats.record(tap.in_tok, tap.out_tok, tap.cached, ttft=ttft,
+                            decode_s=decode_s or None,
+                            prefilled=tap.in_tok - tap.cached + warm.get("prefilled", 0))
+        # Responses 的对话在 input（可以只是一句话），系统提示在 instructions
+        inp = body.get("input")
+        messages = body["messages"] if "messages" in body else (
+            inp if isinstance(inp, list) else [{"role": "user", "content": inp}])
         ENGINE.stats.record_context({
             "id": uuid.uuid4().hex,
             "time": t0,
             "model": ENGINE.model_id,
-            "messages": body.get("messages"),
-            "system": body.get("system"),
+            "messages": messages,
+            "system": body.get("system", body.get("instructions")),
             "tools": body.get("tools"),
-            "preview": content or "",
+            "preview": proxy.preview(body),
             "raw_output": "".join(tap.text),
             "input_tokens": tap.in_tok,
             "output_tokens": tap.out_tok,
             "cached_tokens": tap.cached,
             "duration": round(elapsed, 2),
             "tps": round(tap.out_tok / elapsed, 1) if elapsed > 0 else 0,
-            "stream": bool(body.get("stream")),
+            "ttft": ttft,
+            "decode_tps": decode_tps,
+            "stream": stream,
             "stop_reason": tap.stop,
             "sampling": {k: body.get(k) for k in ("temperature", "top_p", "top_k")},
             "enable_thinking": body["chat_template_kwargs"]["enable_thinking"],
         })
         print(f"[请求] in={tap.in_tok} (缓存{tap.cached}) out={tap.out_tok} "
               f"{elapsed:.1f}s {tap.out_tok / elapsed if elapsed else 0:.1f}tok/s "
-              f"stop={tap.stop}", flush=True)
+              + (f"首字{ttft:.2f}s 解码{decode_tps}tok/s " if ttft is not None else "")
+              + f"stop={tap.stop}", flush=True)
 
 
 def main():

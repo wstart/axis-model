@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import json
+import statistics
 import threading
 import time
 from collections import deque
@@ -21,6 +22,9 @@ class Stats:
         self.total_out = 0
         self.total_cached = 0
         self.started = time.time()
+        # 最近成功请求的速度：(首字耗时, 解码耗时, 输出token, 首字前实际预填的token)，
+        # 非流式请求没有前两项
+        self.recent: deque[tuple[float | None, float | None, int, int]] = deque(maxlen=20)
 
         # 最近若干次请求的完整上下文
         self.keep_contexts = keep_contexts
@@ -35,7 +39,10 @@ class Stats:
         while self.events and self.events[0][0] < cutoff:
             self.events.popleft()
 
-    def record(self, in_tok: int, out_tok: int, cached: int):
+    def record(self, in_tok: int, out_tok: int, cached: int,
+               ttft: float | None = None, decode_s: float | None = None,
+               prefilled: int | None = None):
+        """prefilled：首字之前实际预填的 token，默认即未命中缓存的输入。"""
         now = time.time()
         with self.lock:
             self.events.append((now, in_tok, out_tok, cached))
@@ -44,6 +51,21 @@ class Stats:
             self.total_in += in_tok
             self.total_out += out_tok
             self.total_cached += cached
+            self.recent.append((ttft, decode_s, out_tok,
+                                in_tok - cached if prefilled is None else prefilled))
+
+    def _speeds(self) -> dict[str, Any]:
+        """最近成功请求的首字耗时中位数，以及按 token 加权的解码、预填速度：
+        几十 token 的追问和几万 token 的冷启动混在一起，取比值的中位数没有意义。"""
+        ttfts = [r[0] for r in self.recent if r[0] is not None]
+        dec = [(r[2], r[1]) for r in self.recent if r[1]]
+        pre = [(r[3], r[0]) for r in self.recent if r[0]]
+        return {
+            "requests": len(self.recent),
+            "ttft_p50": round(statistics.median(ttfts), 2) if ttfts else None,
+            "decode_tps": round(sum(n for n, _ in dec) / sum(s for _, s in dec), 1) if dec else None,
+            "prefill_tps": round(sum(n for n, _ in pre) / sum(s for _, s in pre), 1) if pre else None,
+        }
 
     def record_context(self, payload: dict[str, Any]):
         """留存一次请求的完整上下文（渲染后的 prompt + 原始 messages）。"""
@@ -80,11 +102,15 @@ class Stats:
                 "window_requests": n,
                 "window_seconds": round(elapsed, 1),
                 "cache_hit_rate": round(win_cached / win_in * 100, 1) if win_in else 0.0,
+                # 启动或切换模型以来（切换时整个 Stats 重建）
+                "cache_hit_rate_total": (round(self.total_cached / self.total_in * 100, 1)
+                                         if self.total_in else 0.0),
                 "total_requests": self.total_requests,
                 "total_in": self.total_in,
                 "total_out": self.total_out,
                 "total_cached": self.total_cached,
                 "uptime": round(now - self.started, 1),
+                "recent": self._speeds(),
             }
 
     def recent_contexts(self, limit: int = 20) -> list[dict[str, Any]]:
@@ -101,6 +127,8 @@ class Stats:
                 "cached_tokens": c.get("cached_tokens"),
                 "duration": c.get("duration"),
                 "tps": c.get("tps"),
+                "ttft": c.get("ttft"),
+                "decode_tps": c.get("decode_tps"),
                 "n_messages": len(c.get("messages") or []),
                 "n_tools": len(c.get("tools") or []),
                 "stream": c.get("stream"),
