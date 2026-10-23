@@ -31,6 +31,12 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str) -> dict[str, Any]
       Qwen 模板默认思考，Anthropic 的 thinking 字段又压不过模板开关。
       splash 里 kwargs 的 enable_thinking 也压过 Chat 的 reasoning_effort 与
       Responses 的 reasoning.effort，三种协议同一个开关
+    - 默认保留历史轮的思考（preserve_thinking）。Qwen3.6 的模板只给最后一条真实
+      用户消息之后的助手轮渲染 <think> 段：用户一追问，上一段工具循环里的助手轮
+      就换了写法，前缀缓存从循环起点失效、整段重算。Qwen3.8 的模板本来就保留。
+      Messages 只能经 chat_template_kwargs 传（顶层字段 splash 不读），三种协议
+      都走这里；客户端自己设了（顶层 preserve_thinking、kwargs，或 Messages 用
+      context_management 的 clear_thinking 指定了怎么清）就不动
     """
     body["model"] = MODEL_ALIAS
     if path.endswith("/count_tokens"):
@@ -47,6 +53,12 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str) -> dict[str, Any]
         body[limits[0]] = cfg.max_tokens
     kwargs = dict(body.get("chat_template_kwargs") or {})
     kwargs.setdefault("enable_thinking", cfg.enable_thinking)
+    cm = body.get("context_management")
+    edits = cm.get("edits") if isinstance(cm, dict) else None
+    clears = isinstance(edits, list) and any(
+        isinstance(e, dict) and e.get("type") == "clear_thinking_20251015" for e in edits)
+    if body.get("preserve_thinking") is None and not clears:
+        kwargs.setdefault("preserve_thinking", True)
     body["chat_template_kwargs"] = kwargs
     return body
 

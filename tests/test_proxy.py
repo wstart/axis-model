@@ -335,6 +335,38 @@ def test_stored_response_get_and_delete_pass_through(proxy, splash):
     assert code == 404
 
 
+def test_preserve_thinking_on_by_default():
+    """Qwen3.6 的模板只给最后一条用户消息之后的助手轮渲染 <think> 段，用户一追问，
+    上一段工具循环就换了写法，前缀缓存从循环起点失效。Messages 的顶层字段 splash
+    不读，三种协议都经 chat_template_kwargs 传。"""
+    cfg = backend.Config()
+    for path, body in (("/v1/messages", {"messages": []}),
+                       ("/chat/completions", {"messages": []}),
+                       ("/v1/responses", {"input": "hi"})):
+        b = proxy.prepare_body(body, cfg, path)
+        assert b["chat_template_kwargs"]["preserve_thinking"] is True, path
+
+
+@pytest.mark.parametrize("path,body", [
+    ("/chat/completions", {"messages": [], "chat_template_kwargs": {"preserve_thinking": False}}),
+    ("/chat/completions", {"messages": [], "preserve_thinking": False}),
+    ("/v1/responses", {"input": "hi", "preserve_thinking": False}),
+    # Anthropic 的清理策略：只留最近一轮的思考
+    ("/v1/messages", {"messages": [], "context_management": {"edits": [
+        {"type": "clear_thinking_20251015", "keep": {"type": "thinking_turns", "value": 1}}]}}),
+])
+def test_client_choice_on_thinking_history_wins(path, body):
+    b = proxy.prepare_body(body, backend.Config(), path)
+    assert b["chat_template_kwargs"].get("preserve_thinking") in (None, False)
+    assert b.get("preserve_thinking") in (None, False)
+
+
+def test_count_tokens_is_left_alone():
+    b = proxy.prepare_body({"model": "x", "messages": []}, backend.Config(),
+                           "/v1/messages/count_tokens")
+    assert b == {"model": "axis_model", "messages": []}
+
+
 def test_responses_stream_error_is_response_failed(proxy, splash):
     """Responses 的流里出错要发 response.failed，Codex 认这个事件。"""
     splash.mode = "die"
