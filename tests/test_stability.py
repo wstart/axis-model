@@ -11,7 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-import server
+import backend
+import proxy
 from conftest import CHAT_SSE, MESSAGES_SSE, make_backend, request
 from stats import Stats
 
@@ -20,20 +21,20 @@ from stats import Stats
 
 def test_any_model_name_is_accepted():
     """splash 对不认识的模型名回 404，而 Claude Code 的后台任务会用 haiku 之类的名字。"""
-    b = server.prepare_body({"model": "claude-haiku-4-5", "messages": []},
-                            server.Config(), "/v1/messages")
-    assert b["model"] == server.MODEL_ALIAS
+    b = proxy.prepare_body({"model": "claude-haiku-4-5", "messages": []},
+                            backend.Config(), "/v1/messages")
+    assert b["model"] == backend.MODEL_ALIAS
 
 
 def test_panel_defaults_fill_only_missing_fields():
-    cfg = server.Config()
-    b = server.prepare_body({"messages": [], "temperature": 0}, cfg, "/v1/messages")
+    cfg = backend.Config()
+    b = proxy.prepare_body({"messages": [], "temperature": 0}, cfg, "/v1/messages")
     assert b["temperature"] == 0                # 0 是有效值，不能当成没给
     assert b["top_p"] == cfg.top_p and b["top_k"] == cfg.top_k
     assert b["max_tokens"] == cfg.max_tokens
     assert "min_p" not in b                     # Anthropic 协议没有 min_p
 
-    b = server.prepare_body({"messages": [], "max_completion_tokens": 50}, cfg,
+    b = proxy.prepare_body({"messages": [], "max_completion_tokens": 50}, cfg,
                             "/chat/completions")
     assert "max_tokens" not in b                # 客户端用新字段给了上限
     assert b["min_p"] == cfg.min_p
@@ -41,12 +42,12 @@ def test_panel_defaults_fill_only_missing_fields():
 
 def test_thinking_follows_panel_unless_request_sets_template_switch():
     """Qwen 模板默认思考；Anthropic 的 thinking 字段压不过模板开关，只能靠 kwargs 关。"""
-    cfg = server.Config()
-    b = server.prepare_body({"messages": [], "thinking": {"type": "enabled", "budget_tokens": 2048}},
+    cfg = backend.Config()
+    b = proxy.prepare_body({"messages": [], "thinking": {"type": "enabled", "budget_tokens": 2048}},
                             cfg, "/v1/messages")
     assert b["chat_template_kwargs"]["enable_thinking"] is False
 
-    b = server.prepare_body({"messages": [], "chat_template_kwargs": {"enable_thinking": True}},
+    b = proxy.prepare_body({"messages": [], "chat_template_kwargs": {"enable_thinking": True}},
                             cfg, "/chat/completions")
     assert b["chat_template_kwargs"]["enable_thinking"] is True
 
@@ -60,7 +61,7 @@ def test_messages_stream_passes_through_and_counts_cache(proxy, fake_splash):
     assert code == 200
     assert out == MESSAGES_SSE                  # 逐字节原样转发
     path, body = fake_splash.requests[-1]
-    assert path == "/v1/messages" and body["model"] == server.MODEL_ALIAS
+    assert path == "/v1/messages" and body["model"] == backend.MODEL_ALIAS
 
     _, st = request(proxy, "GET", "/stats")
     st = json.loads(st)
@@ -187,7 +188,7 @@ def test_drafts_are_not_listed_as_models(tmp_path):
         d.mkdir()
         (d / "config.json").write_text(json.dumps(cfg))
         (d / "model.safetensors").write_bytes(b"x")
-    assert [m["id"] for m in server.discover_models([str(tmp_path)])] == ["Qwen3.6-35B-A3B-8bit"]
+    assert [m["id"] for m in backend.discover_models([str(tmp_path)])] == ["Qwen3.6-35B-A3B-8bit"]
 
 
 # ---------- 上下文留存 ----------
@@ -245,20 +246,20 @@ def test_missing_draft_is_downloaded_then_loaded(tmp_path, monkeypatch):
     model.mkdir()
     (model / "config.json").write_text("{}")
     dl = FakeDownloader()
-    monkeypatch.setattr(server, "DOWNLOADER", dl)
-    monkeypatch.setattr(server, "MODEL_ROOTS", [str(tmp_path)])
-    monkeypatch.setattr(server, "start_download", lambda repo, subdir="": dl.start(repo))
-    # 只换掉 server 模块里的 time：轮询下载状态不必真等 5 秒，测试自己的 sleep 照常
-    monkeypatch.setattr(server, "time", SimpleNamespace(time=time.time, sleep=lambda s: None))
-    monkeypatch.setattr(server.splash_backend, "installed", lambda: True)
-    monkeypatch.setattr(server.splash_backend, "family", lambda p: "Qwen3.8-27B")
-    monkeypatch.setattr(server.splash_backend, "draft_repo", lambda f: "incoai/Qwen3.8-27B-DFlash2")
+    monkeypatch.setattr(backend, "DOWNLOADER", dl)
+    monkeypatch.setattr(backend, "MODEL_ROOTS", [str(tmp_path)])
+    monkeypatch.setattr(backend, "start_download", lambda repo, subdir="": dl.start(repo))
+    # 只换掉 backend 模块里的 time：轮询下载状态不必真等 5 秒，测试自己的 sleep 照常
+    monkeypatch.setattr(backend, "time", SimpleNamespace(time=time.time, sleep=lambda s: None))
+    monkeypatch.setattr(backend.splash_backend, "installed", lambda: True)
+    monkeypatch.setattr(backend.splash_backend, "family", lambda p: "Qwen3.8-27B")
+    monkeypatch.setattr(backend.splash_backend, "draft_repo", lambda f: "incoai/Qwen3.8-27B-DFlash2")
     loaded = []
-    monkeypatch.setattr(server.splash_backend, "prepare", lambda p, d: (loaded.append(d.name), p)[1])
-    monkeypatch.setattr(server.splash_backend.Splash, "start", lambda self, p, mid: 1.0)
-    monkeypatch.setattr(server.splash_backend.Splash, "alive", property(lambda self: bool(loaded)))
+    monkeypatch.setattr(backend.splash_backend, "prepare", lambda p, d: (loaded.append(d.name), p)[1])
+    monkeypatch.setattr(backend.splash_backend.Splash, "start", lambda self, p, mid: 1.0)
+    monkeypatch.setattr(backend.splash_backend.Splash, "alive", property(lambda self: bool(loaded)))
 
-    b = server.Backend("", "local", None, port=1)
+    b = backend.Backend("", "local", None, port=1)
     msg = b.load(str(model))
     assert "失败" in msg and "已开始下载" in msg
     assert dl.started == ["incoai/Qwen3.8-27B-DFlash2"]
@@ -284,20 +285,20 @@ def test_switch_to_model_without_draft_keeps_current_one(tmp_path, monkeypatch):
     target.mkdir()
     (target / "config.json").write_text("{}")
     dl = FakeDownloader()
-    monkeypatch.setattr(server, "DOWNLOADER", dl)
-    monkeypatch.setattr(server, "MODEL_ROOTS", [str(tmp_path)])
-    monkeypatch.setattr(server, "start_download", lambda repo, subdir="": dl.start(repo))
-    monkeypatch.setattr(server, "time", SimpleNamespace(time=time.time, sleep=lambda s: None))
-    monkeypatch.setattr(server.splash_backend, "installed", lambda: True)
-    monkeypatch.setattr(server.splash_backend, "family", lambda p: "Qwen3.8-27B")
-    monkeypatch.setattr(server.splash_backend, "draft_repo", lambda f: "incoai/Qwen3.8-27B-DFlash2")
-    monkeypatch.setattr(server.splash_backend, "prepare", lambda p, d: p)
+    monkeypatch.setattr(backend, "DOWNLOADER", dl)
+    monkeypatch.setattr(backend, "MODEL_ROOTS", [str(tmp_path)])
+    monkeypatch.setattr(backend, "start_download", lambda repo, subdir="": dl.start(repo))
+    monkeypatch.setattr(backend, "time", SimpleNamespace(time=time.time, sleep=lambda s: None))
+    monkeypatch.setattr(backend.splash_backend, "installed", lambda: True)
+    monkeypatch.setattr(backend.splash_backend, "family", lambda p: "Qwen3.8-27B")
+    monkeypatch.setattr(backend.splash_backend, "draft_repo", lambda f: "incoai/Qwen3.8-27B-DFlash2")
+    monkeypatch.setattr(backend.splash_backend, "prepare", lambda p, d: p)
     stops: list[int] = []
-    monkeypatch.setattr(server.splash_backend.Splash, "stop", lambda self: stops.append(1))
-    monkeypatch.setattr(server.splash_backend.Splash, "start", lambda self, p, mid: 1.0)
-    monkeypatch.setattr(server.splash_backend.Splash, "alive", property(lambda self: True))
+    monkeypatch.setattr(backend.splash_backend.Splash, "stop", lambda self: stops.append(1))
+    monkeypatch.setattr(backend.splash_backend.Splash, "start", lambda self, p, mid: 1.0)
+    monkeypatch.setattr(backend.splash_backend.Splash, "alive", property(lambda self: True))
 
-    b = server.Backend("", "local", None, port=1)
+    b = backend.Backend("", "local", None, port=1)
     b.model_path, b.model_id = "/models/Qwen3.6-35B-A3B-8bit", "Qwen3.6-35B-A3B-8bit"
     msg = b.load(str(target))
     assert "已开始下载" in msg and "当前模型继续可用" in msg

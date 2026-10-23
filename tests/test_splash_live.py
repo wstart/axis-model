@@ -17,6 +17,7 @@ import time
 
 import pytest
 
+from backend import Backend
 import server
 import splash_backend
 from conftest import request
@@ -35,7 +36,7 @@ def backend():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    b = server.Backend(MODEL, "live", None, port=port)
+    b = Backend(MODEL, "live", None, port=port)
     assert b.ready, b._load_error
     yield b
     b.splash.stop()

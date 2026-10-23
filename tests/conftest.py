@@ -23,6 +23,7 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "mlx_server"))
 
+import backend  # noqa: E402
 import server  # noqa: E402
 
 MESSAGES_SSE = (
@@ -146,8 +147,8 @@ def fake_splash():
     f.close()
 
 
-def make_backend(port: int, ready: bool = True, ctx_dir: Path | None = None) -> server.Backend:
-    b = server.Backend("", "local", ctx_dir, port=port)
+def make_backend(port: int, ready: bool = True, ctx_dir: Path | None = None) -> backend.Backend:
+    b = backend.Backend("", "local", ctx_dir, port=port)
     if ready:
         b.model_path, b.model_id, b._load_error = "/fake/model", "fake", None
         b.splash.proc = _Alive()
