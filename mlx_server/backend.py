@@ -26,6 +26,42 @@ MODEL_ALIAS = "axis_model"
 DOWNLOADER: "hub.Downloader | None" = None
 
 
+# ---------------- 模型目录 ----------------
+
+_CHECKED: dict[str, tuple[int, dict[str, Any]]] = {}
+
+
+def check_model_dir(d: Path) -> dict[str, Any]:
+    """splash 能否加载这个目录：format、family、vision、supported，不能时 reason 说明原因。
+
+    要起 model-check 子进程、GGUF 还要读十来 MB 的文件头，而应用每 2 秒轮询一次
+    模型列表，所以按目录 mtime 缓存：目录里增删文件（下载开始、结束）才重查。
+    """
+    r: dict[str, Any] = {"format": splash_backend.model_format(d) or "mlx", "family": None,
+                         "vision": False, "supported": False, "reason": ""}
+    if not splash_backend.installed():
+        return dict(r, reason=splash_backend.INSTALL_HINT)   # 不缓存：装上后不必重启服务
+    key, mtime = str(d), d.stat().st_mtime_ns
+    if key in _CHECKED and _CHECKED[key][0] == mtime:
+        return _CHECKED[key][1]
+    try:
+        if any(d.glob("*.aria2")) or any(d.glob("*.incomplete")):
+            raise SplashError("下载未完成")
+        r["vision"] = splash_backend.model_files(d)[2]
+        r["family"] = splash_backend.family(d)
+        if not splash_backend.draft_repo(r["family"]):
+            raise SplashError(f"splash 还没有发布 {r['family']} 的草稿模型")
+        r["supported"] = True
+    except (SplashError, OSError, subprocess.SubprocessError) as e:
+        r["reason"] = str(e)
+    _CHECKED[key] = (mtime, r)
+    return r
+
+
+def _weights(d: Path, fmt: str) -> list[Path]:
+    return list(d.glob("*.gguf" if fmt == "gguf" else "*.safetensors"))
+
+
 def inspect_model_dir(path: str) -> dict[str, Any]:
     """检查一个目录能否作为模型由 splash 加载，并读出关键信息。"""
     p = Path(path).expanduser()
@@ -33,25 +69,33 @@ def inspect_model_dir(path: str) -> dict[str, Any]:
         return {"ok": False, "error": "路径不存在"}
     if not p.is_dir():
         return {"ok": False, "error": "不是目录"}
-    if not (p / "config.json").exists():
-        return {"ok": False, "error": "缺少 config.json（不是 MLX/HF 格式模型）"}
-    shards = list(p.glob("*.safetensors"))
-    if not shards:
-        return {"ok": False, "error": "没有 .safetensors 权重文件（GGUF 格式不支持）"}
-    if list(p.glob("*.aria2")) or list(p.glob("*.incomplete")):
-        return {"ok": False, "error": "存在未完成的下载分片"}
-    if not splash_backend.installed():
-        return {"ok": False, "error": splash_backend.INSTALL_HINT}
-    try:
-        fam = splash_backend.family(p)
-    except SplashError as e:
-        return {"ok": False, "error": str(e)}
+    fmt = splash_backend.model_format(p)
+    weights = _weights(p, fmt)
+    if not fmt or not weights:
+        return {"ok": False, "error": "没有权重文件：MLX 模型要 config.json + .safetensors，"
+                                      "GGUF 模型要 .gguf"}
+    c = check_model_dir(p)
+    if not c["supported"]:
+        return {"ok": False, "error": c["reason"], "format": fmt}
 
     info: dict[str, Any] = {
-        "ok": True, "path": str(p), "id": p.name, "family": fam,
-        "size_gb": round(sum(f.stat().st_size for f in shards) / 1e9, 2),
-        "shards": len(shards),
+        "ok": True, "path": str(p), "id": p.name, "family": c["family"], "format": fmt,
+        "vision": c["vision"], "size_gb": round(sum(f.stat().st_size for f in weights) / 1e9, 2),
     }
+    if fmt == "gguf":
+        parts, _ = splash_backend.gguf_files(p)
+        meta, _ = splash_backend.gguf_header(parts[0])
+        arch = meta.get("general.architecture", "?")
+        # 文件名去掉模型名就是量化版本：Qwen3.8-27B-UD-Q4_K_XL.gguf → UD-Q4_K_XL
+        stem = splash_backend.SPLIT_GGUF.sub("", parts[0].name).removesuffix(".gguf")
+        base = meta.get("general.basename") or ""
+        ne = meta.get(f"{arch}.expert_count")
+        info.update(shards=len(parts), arch=arch, model_type=arch,
+                    quant=stem.removeprefix(base + "-") if base else stem,
+                    moe=f"{ne}专家/激活{meta.get(f'{arch}.expert_used_count')}" if ne else "dense",
+                    context=meta.get(f"{arch}.context_length"))
+        return info
+    info["shards"] = len(weights)
     try:
         cfg = json.loads((p / "config.json").read_text())
         t = cfg.get("text_config", cfg)
@@ -68,29 +112,32 @@ def inspect_model_dir(path: str) -> dict[str, Any]:
 
 
 def discover_models(roots: list[str]) -> list[dict[str, Any]]:
-    """扫描目录，找出可用的 MLX 模型（有 config.json + safetensors 即算）。"""
+    """扫描模型目录（MLX 或 GGUF）。能加载的排前；不能加载的也列出来并给原因，
+    免得用户对着一个怎么也不出现的目录摸不着头脑。"""
     found: list[dict[str, Any]] = []
     for root in roots:
         rp = Path(root).expanduser()
         if not rp.is_dir():
             continue
         for d in sorted(rp.iterdir()):
-            if not d.is_dir():
+            if not d.is_dir() or d.name.startswith("."):
                 continue
-            if not (d / "config.json").exists():
-                continue
-            shards = list(d.glob("*.safetensors"))
-            if not shards:
-                continue
-            # 还在下载的跳过
-            if list(d.glob("*.aria2")) or list(d.glob("*.incomplete")):
-                continue
+            fmt = splash_backend.model_format(d)
+            cfg = d / "config.json"
             # splash 的草稿模型只给主模型配对用，不能单独加载，别列出来让人误选
-            if "dflash_config" in (d / "config.json").read_text(errors="ignore"):
+            if not fmt or (cfg.exists() and "dflash_config" in cfg.read_text(errors="ignore")):
                 continue
-            size = sum(f.stat().st_size for f in shards)
+            weights = _weights(d, fmt)
+            c = check_model_dir(d) if weights else {
+                "format": fmt, "family": None, "vision": False, "supported": False,
+                "reason": "没有权重文件（.safetensors 或 .gguf）"}
+            repo = splash_backend.draft_repo(c["family"]) if c["family"] else None
             found.append({"id": d.name, "path": str(d),
-                          "size_gb": round(size / 1e9, 1)})
+                          "size_gb": round(sum(f.stat().st_size for f in weights) / 1e9, 1),
+                          **c,
+                          "draft_ready": bool(repo and splash_backend.find_draft(
+                              repo, [str(rp)] + MODEL_ROOTS))})
+    found.sort(key=lambda m: not m["supported"])    # 稳定排序，各组内仍按名字
     return found
 
 
@@ -176,7 +223,7 @@ class Backend:
         if not splash_backend.installed():
             self._load_error = SplashError(splash_backend.INSTALL_HINT)
             print(f"[启动] {splash_backend.INSTALL_HINT}；进入待命模式", flush=True)
-        elif not model_path or not (Path(model_path).expanduser() / "config.json").exists():
+        elif not model_path or not splash_backend.model_format(Path(model_path).expanduser()):
             print(f"[启动] 无可用模型（{model_path or '未指定'}），进入待命模式："
                   "管理接口可用，推理接口返回 503", flush=True)
         else:
@@ -201,9 +248,12 @@ class Backend:
             try:
                 if not splash_backend.installed():
                     raise SplashError(splash_backend.INSTALL_HINT)
-                if not (p / "config.json").exists():
+                if not splash_backend.model_format(p):
                     raise SplashError(f"路径不存在或不是模型目录：{p}")
-                draft = self._draft(splash_backend.family(p), p, model_id)
+                info = check_model_dir(p)
+                if not info["supported"]:
+                    raise SplashError(info["reason"])
+                draft = self._draft(info["family"], p, model_id)
                 prepared = splash_backend.prepare(p, draft)
             except (SplashError, OSError, subprocess.SubprocessError) as e:
                 if self.ready:
