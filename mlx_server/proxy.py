@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import threading
 import time
 from typing import Any
 
@@ -96,6 +98,53 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str,
         kwargs.setdefault("preserve_thinking", True)
     body["chat_template_kwargs"] = kwargs
     return body
+
+
+# ---------------- 工具段预热 ----------------
+
+# 当前模型下已预热（或正在预热）的工具段摘要；换了模型（generation 变了）就清空
+_warmed: set[str] = set()
+_warmed_gen: int | None = None
+_warm_lock = threading.Lock()
+
+
+def claim_warmup(upath: str, body: dict[str, Any], generation: int) -> str | None:
+    """这组工具（连同模板参数，按协议分开：两种协议的工具渲染出来不一样）在当前
+    模型下第一次出现时登记下来并返回摘要，调用方据此去预热；已预热过或正在预热的
+    返回 None，并发的第二个请求不会再发一遍。"""
+    global _warmed_gen
+    if not body.get("tools") or upath.endswith("/count_tokens"):
+        return None
+    key = hashlib.sha256(json.dumps([upath, body["tools"], body.get("chat_template_kwargs")],
+                                    ensure_ascii=False).encode()).hexdigest()
+    with _warm_lock:
+        if generation != _warmed_gen:
+            _warmed.clear()
+            _warmed_gen = generation
+        if key in _warmed:
+            return None
+        _warmed.add(key)
+    return key
+
+
+def release_warmup(key: str):
+    """预热没做成（splash 出错或不可用），下次同一组工具再试。"""
+    with _warm_lock:
+        _warmed.discard(key)
+
+
+def warmup_body(upath: str, body: dict[str, Any]) -> dict[str, Any]:
+    """预热用的极短请求：同样的工具与模板参数，不带 system，用户消息只有一个 "."，
+    生成 1 个 token，非流式。"""
+    w: dict[str, Any] = {"model": body["model"], "tools": body["tools"], "stream": False,
+                         "chat_template_kwargs": body.get("chat_template_kwargs")}
+    if body.get("cache_salt") is not None:      # 不同 salt 的请求之间不共享缓存
+        w["cache_salt"] = body["cache_salt"]
+    if upath == "/v1/responses":
+        w.update(input=".", max_output_tokens=1, store=False)
+    else:
+        w.update(messages=[{"role": "user", "content": "."}], max_tokens=1)
+    return w
 
 
 # Responses 流式里带正文增量的事件（splash 的推理走 summary 那个）

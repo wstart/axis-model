@@ -7,6 +7,7 @@ import http.client
 import json
 import os
 import socket
+import threading
 import time
 
 import pytest
@@ -85,12 +86,15 @@ STATUS = {
 @pytest.fixture
 def splash(fake_splash):
     """conftest 的假 splash 再加上 GET/DELETE 路由（聊天页、/status、已存的 Responses）、
-    Responses 应答，以及 paced 模式：流式 Messages 先发 message_start，0.3 秒后才出正文，
-    再过 0.2 秒结束，用来量首字与解码耗时。各测试里与 proxy 夹具用的是同一个实例。"""
+    Responses 应答，以及几种 mode：paced 时流式 Messages 先发 message_start，0.3 秒后才出
+    正文，再过 0.2 秒结束，用来量首字与解码耗时；warmfail 时预热请求（max_tokens 为 1）
+    回 503；warmhold 时预热请求等 fake.hold 置位才应答。各测试里与 proxy 夹具用的是
+    同一个实例。"""
     fake = fake_splash
     fake.gets = []
     fake.stored = {"resp_abc": RESPONSES_JSON}
     fake.status = STATUS
+    fake.hold = threading.Event()
     base = fake.srv.RequestHandlerClass
 
     class H(base):
@@ -121,7 +125,7 @@ def splash(fake_splash):
             else:
                 self._send(404, "application/json", b'{"error": {"message": "not found"}}')
 
-        def _paced(self, body: dict):
+        def _paced(self):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
@@ -136,12 +140,20 @@ def splash(fake_splash):
             self.wfile.write(b"0\r\n\r\n")
 
         def do_POST(self):
-            if fake.mode == "paced" and self.path == "/v1/messages":
+            if fake.mode in ("paced", "warmfail", "warmhold") and self.path == "/v1/messages":
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fake.requests.append((self.path, body))
+                warmup = body.get("max_tokens") == 1
+                if fake.mode == "warmfail" and warmup:
+                    self._send(503, "application/json", b'{"type": "error", "error": '
+                               b'{"type": "overloaded_error", "message": "busy"}}')
+                    return
+                if fake.mode == "warmhold" and warmup:
+                    fake.hold.wait(5)
                 if body.get("stream"):
-                    return self._paced(body)
-                self._send(200, "application/json", json.dumps(MESSAGES_JSON).encode())
+                    self._paced()
+                else:
+                    self._send(200, "application/json", json.dumps(MESSAGES_JSON).encode())
                 return
             if self.path != "/v1/responses":
                 return super().do_POST()
@@ -164,6 +176,13 @@ def splash(fake_splash):
 
     fake.srv.RequestHandlerClass = H
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _fresh_warmups(monkeypatch):
+    """预热登记是模块级的，每个测试从空白开始。"""
+    monkeypatch.setattr(proxy, "_warmed", set())
+    monkeypatch.setattr(proxy, "_warmed_gen", None)
 
 
 def call(port: int, method: str, path: str, body=None,
@@ -585,3 +604,108 @@ def test_preview_skips_reminders_and_names_tool_results():
     assert proxy.preview({"input": inp}) == "工具结果: shell"
     assert proxy.preview({"input": inp[:1]}) == "跑测试"
     assert proxy.preview({"input": "hi"}) == "hi"
+
+
+# ---------- 工具段预热 ----------
+
+TOOLS = [{"name": "Read", "description": "Read a file.", "input_schema": {
+    "type": "object", "properties": {"file_path": {"type": "string"}}, "required": ["file_path"]}}]
+
+
+def _ask(port: int, **extra) -> tuple[int, bytes]:
+    """一个带工具的 Claude Code 式请求：system 里是随项目变的工作目录。"""
+    body = {"system": "cwd: /a", "tools": TOOLS,
+            "messages": [{"role": "user", "content": "hi"}], **extra}
+    return request(port, "POST", "/v1/messages", body)
+
+
+def _warmups(fake) -> list[dict]:
+    return [b for _, b in fake.requests if 1 in (b.get("max_tokens"), b.get("max_output_tokens"))]
+
+
+def test_first_use_of_tools_is_warmed_up_once(proxy, fake_splash):
+    """工具段第一次出现时另发一个极短请求：同样的工具与模板参数、不带 system、只问 "."、
+    生成 1 个 token、非流式，比真实请求先到。之后同一组工具（换了项目也一样）不再预热。"""
+    assert _ask(proxy)[0] == 200
+    (wpath, warm), (rpath, real) = fake_splash.requests
+    assert wpath == rpath == "/v1/messages"
+    assert warm == {"model": "axis_model", "tools": TOOLS, "stream": False,
+                    "chat_template_kwargs": real["chat_template_kwargs"],
+                    "messages": [{"role": "user", "content": "."}], "max_tokens": 1}
+    assert real["system"] == "cwd: /a" and real["max_tokens"] == backend.Config().max_tokens
+
+    assert _ask(proxy, system="cwd: /b")[0] == 200
+    assert len(fake_splash.requests) == 3 and len(_warmups(fake_splash)) == 1
+
+
+def test_warmup_again_for_new_tools_template_args_or_model(serve, fake_splash):
+    b = make_backend(fake_splash.port)
+    port = serve(b)
+    _ask(port)
+    _ask(port, tools=TOOLS + [dict(TOOLS[0], name="Write")])           # 换了一组工具
+    _ask(port, chat_template_kwargs={"enable_thinking": True})          # 模板参数变了
+    b.generation = 1                                                    # 换了模型
+    _ask(port)
+    assert len(_warmups(fake_splash)) == 4 and len(fake_splash.requests) == 8
+
+
+@pytest.mark.parametrize("path,upath", [("/chat/completions", "/v1/chat/completions"),
+                                        ("/v1/responses", "/v1/responses")])
+def test_warmup_body_per_protocol(proxy, splash, path, upath):
+    tools = [{"type": "function", "function": {"name": "ls", "parameters": {"type": "object"}}}]
+    body = {"tools": tools, "cache_salt": "s1"}     # 不同 salt 互不共享缓存，预热得带上
+    if path == "/v1/responses":
+        body.update(input="hi", instructions="cwd: /a")
+    else:
+        body["messages"] = [{"role": "system", "content": "cwd: /a"},
+                            {"role": "user", "content": "hi"}]
+    assert request(proxy, "POST", path, body)[0] == 200
+    (wpath, warm), (rpath, _) = splash.requests
+    assert wpath == rpath == upath and warm["cache_salt"] == "s1" and warm["tools"] == tools
+    if path == "/v1/responses":
+        assert (warm["input"], warm["max_output_tokens"], warm["store"]) == (".", 1, False)
+        assert "instructions" not in warm
+    else:
+        assert warm["messages"] == [{"role": "user", "content": "."}] and warm["max_tokens"] == 1
+
+
+def test_no_warmup_without_tools_or_for_count_tokens(proxy, fake_splash):
+    msg = [{"role": "user", "content": "hi"}]
+    request(proxy, "POST", "/v1/messages", {"messages": msg})
+    request(proxy, "POST", "/v1/messages/count_tokens", {"tools": TOOLS, "messages": msg})
+    assert len(fake_splash.requests) == 2 and not _warmups(fake_splash)
+
+
+def test_failed_warmup_does_not_block_request_and_is_retried(proxy, splash):
+    import proxy as module          # 参数 proxy 是夹具给的端口
+    splash.mode = "warmfail"
+    assert _ask(proxy)[0] == 200
+    for _ in range(100):            # 预热在后台线程里，等它把失败记下（撤销登记）
+        if not module._warmed:
+            break
+        time.sleep(0.02)
+    splash.mode = "ok"
+    assert _ask(proxy)[0] == 200
+    assert len(_warmups(splash)) == 2 and len(splash.requests) == 4
+
+
+def test_real_request_does_not_wait_for_warmup(proxy, splash):
+    """预热与真实请求同时进 splash，由 splash 在两者的分叉处安排状态：先等预热做完，
+    预热自己的复用点约四分之一的概率落在工具段末尾之后，真实请求反而更慢。"""
+    splash.mode = "warmhold"
+    t = time.time()
+    assert _ask(proxy)[0] == 200
+    assert time.time() - t < 2                      # 预热还卡着，真实请求已经答完
+    assert not splash.hold.is_set()
+    assert [b["max_tokens"] for _, b in splash.requests] == [1, backend.Config().max_tokens]
+    splash.hold.set()
+
+
+def test_warmup_prefill_counts_toward_prefill_speed(proxy, splash):
+    """首字耗时里含着预热的预填，预热算的 token 不计入的话，预填速度被拉低。"""
+    splash.mode = "paced"
+    assert _ask(proxy, stream=True)[0] == 200
+    c = json.loads(request(proxy, "GET", "/contexts")[1])["contexts"][-1]
+    assert (c["input_tokens"], c["cached_tokens"]) == (100, 90)        # 只记真实请求
+    r = json.loads(request(proxy, "GET", "/stats")[1])["recent"]
+    assert r["prefill_tps"] == round((10 + 10) / c["ttft"], 1)        # 预热与真实请求各未命中 10

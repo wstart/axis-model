@@ -366,9 +366,9 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _upstream(self, path: str, body: dict[str, Any]
+    def _upstream(self, upath: str, body: dict[str, Any]
                   ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
-        """把请求发给 splash，等到响应头。
+        """把请求发给 splash 的 upath，等到响应头。
 
         非流式请求要等整段生成完才有响应头。等待期间探测客户端是否断开：
         客户端超时放弃后若不掐断，splash 会一直生成到 max_tokens，后面的
@@ -380,7 +380,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def _run():
             try:
-                conn.request("POST", proxy.FORWARD[path], json.dumps(body).encode(),
+                conn.request("POST", upath, json.dumps(body).encode(),
                              {"Content-Type": "application/json"})
                 holder["r"] = conn.getresponse()
             except Exception as e:      # noqa: BLE001
@@ -402,12 +402,72 @@ class Handler(BaseHTTPRequestHandler):
             raise holder["e"]
         return conn, holder["r"]
 
+    def _warmup(self, upath: str, body: dict[str, Any]) -> dict[str, int]:
+        """工具段预热。返回的字典在预热做完后记下它实际预填的 token 数（算预填速度用）。
+
+        Qwen 模板先渲染 tools（同一个客户端的工具跨项目相同），再接 system（里面有随
+        项目、会话变的路径）。splash 只在「生成提示之前最后一个完整 32 token 页」、只留
+        最后一个的滚动检查点（每 4096 token）和并发请求的分叉处存可复用的状态，新项目的
+        首个请求在 system 里与已缓存的会话分叉时，分叉点之前往往没有状态可接，只能从头
+        预填（27B 上 1.4 万 token 实测 48 秒）。
+
+        这组工具在当前模型下第一次出现时，另发一个只带工具的极短请求，与真实请求同时进
+        splash：两者正好在工具段末尾分叉，splash 在那里存下状态，此后每个新项目的首个
+        请求都从工具段末尾接着算（实测 48 → 19 秒）。不先等预热做完：那样预热自己的复用点
+        约有四分之一的概率落在工具段末尾之后，真实请求只能从更早的滚动检查点接着算，
+        这一次反而慢 20%–30%；同时发出时 splash 按两者共享的前缀安排状态，没有这个问题。
+        客户端中途断开只取消真实请求，预热照常做完，留给下一次。
+
+        代价：splash 不在离已有状态不足 2048 token 处再存状态，所以第三个起的新项目也从
+        工具段末尾算，而不是从前两个项目在 system 里的分叉处（27B 上多算几百 token，
+        约 2.5 秒）。
+        """
+        done: dict[str, int] = {}
+        key = proxy.claim_warmup(upath, body, getattr(ENGINE, "generation", 0))
+        if not key:
+            return done
+        wbody = proxy.warmup_body(upath, body)
+        port = ENGINE.splash.port
+
+        def run():
+            t = time.time()
+            conn = http.client.HTTPConnection("127.0.0.1", port)
+            try:
+                conn.request("POST", upath, json.dumps(wbody).encode(),
+                             {"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                data = resp.read()
+            except (OSError, http.client.HTTPException) as e:
+                proxy.release_warmup(key)       # 没做成，下次同一组工具再试
+                print(f"[预热] 失败：{e}", flush=True)
+                return
+            finally:
+                conn.close()
+            if resp.status != 200:
+                proxy.release_warmup(key)
+                print(f"[预热] 失败：HTTP {resp.status} {data[:300]!r}", flush=True)
+                return
+            tap = proxy.Tap()
+            try:
+                tap.event(json.loads(data))
+            except ValueError:
+                pass
+            done["prefilled"] = tap.in_tok - tap.cached
+            print(f"[预热] {len(wbody['tools'])} 个工具：in={tap.in_tok} (缓存{tap.cached}) "
+                  f"{time.time() - t:.1f}s", flush=True)
+
+        threading.Thread(target=run, daemon=True).start()
+        time.sleep(0.05)        # 让预热先进 splash，真实请求随后到，接它在分叉处留下的状态
+        return done
+
     def _proxy(self, path: str, body: dict[str, Any]):
         assert ENGINE
         t0 = time.time()
         proxy.prepare_body(body, ENGINE.cfg, path, vision=getattr(ENGINE, "vision", True))
+        upath = proxy.FORWARD[path]
+        warm = self._warmup(upath, body)
         try:
-            conn, resp = self._upstream(path, body)
+            conn, resp = self._upstream(upath, body)
         except BrokenPipeError:
             raise
         except (OSError, http.client.HTTPException) as e:
@@ -484,8 +544,11 @@ class Handler(BaseHTTPRequestHandler):
         ttft = round(tap.first - t0, 2) if stream and tap.first else None
         decode_s = t0 + elapsed - tap.first if ttft is not None and tap.out_tok > 1 else 0.0
         decode_tps = round(tap.out_tok / decode_s, 1) if decode_s > 0 else None
+        # 首字耗时里含着预热的预填（真实请求等它算完工具段），预热算的 token 也要计入，
+        # 否则预填速度被拉低
         ENGINE.stats.record(tap.in_tok, tap.out_tok, tap.cached, ttft=ttft,
-                            decode_s=decode_s or None)
+                            decode_s=decode_s or None,
+                            prefilled=tap.in_tok - tap.cached + warm.get("prefilled", 0))
         # Responses 的对话在 input（可以只是一句话），系统提示在 instructions
         inp = body.get("input")
         messages = body["messages"] if "messages" in body else (

@@ -22,7 +22,7 @@ class Stats:
         self.total_out = 0
         self.total_cached = 0
         self.started = time.time()
-        # 最近成功请求的速度：(首字耗时, 解码耗时, 输出token, 未命中缓存的输入token)，
+        # 最近成功请求的速度：(首字耗时, 解码耗时, 输出token, 首字前实际预填的token)，
         # 非流式请求没有前两项
         self.recent: deque[tuple[float | None, float | None, int, int]] = deque(maxlen=20)
 
@@ -40,7 +40,9 @@ class Stats:
             self.events.popleft()
 
     def record(self, in_tok: int, out_tok: int, cached: int,
-               ttft: float | None = None, decode_s: float | None = None):
+               ttft: float | None = None, decode_s: float | None = None,
+               prefilled: int | None = None):
+        """prefilled：首字之前实际预填的 token，默认即未命中缓存的输入。"""
         now = time.time()
         with self.lock:
             self.events.append((now, in_tok, out_tok, cached))
@@ -49,7 +51,8 @@ class Stats:
             self.total_in += in_tok
             self.total_out += out_tok
             self.total_cached += cached
-            self.recent.append((ttft, decode_s, out_tok, in_tok - cached))
+            self.recent.append((ttft, decode_s, out_tok,
+                                in_tok - cached if prefilled is None else prefilled))
 
     def _speeds(self) -> dict[str, Any]:
         """最近成功请求的首字耗时中位数，以及按 token 加权的解码、预填速度：
