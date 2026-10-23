@@ -1,7 +1,7 @@
 import SwiftUI
 import AppKit
 
-/// 菜单栏里的 MLX 服务面板：状态 + TPM/RPM
+/// 菜单栏里的推理服务面板：状态 + TPM/RPM
 struct ServerPanel: View {
     @ObservedObject var s: MLXServerController
     @Environment(\.openWindow) private var openWindow
@@ -14,7 +14,7 @@ struct ServerPanel: View {
                     .fill(dotColor)
                     .frame(width: 7, height: 7)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("MLX 推理服务")
+                    Text("Splash 推理服务")
                         .font(.system(size: 12, weight: .medium))
                     Text(subtitle)
                         .font(.system(size: 10))
@@ -196,37 +196,6 @@ struct ServerPanel: View {
             .background(Color.secondary.opacity(0.07))
             .clipShape(RoundedRectangle(cornerRadius: 6))
 
-            // 槽位占用
-            VStack(alignment: .leading, spacing: 3) {
-                HStack {
-                    Text("缓存槽位")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("\(s.stats.cacheSlots) / \(s.stats.cacheMaxSlots)")
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(slotColor)
-                    if s.stats.cachedTokensTotal > 0 {
-                        Text("· \(s.stats.cachedTokensTotal / 1000)K token")
-                            .font(.system(size: 9))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                // 槽位格子，一眼看出占了几个
-                HStack(spacing: 2) {
-                    ForEach(0..<max(1, s.stats.cacheMaxSlots), id: \.self) { i in
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(i < s.stats.cacheSlots ? slotColor : Color.secondary.opacity(0.15))
-                            .frame(height: 4)
-                    }
-                }
-                if s.stats.cacheEvictions > 0 {
-                    Text("已淘汰 \(s.stats.cacheEvictions) 次，槽位可能不够用")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.orange)
-                }
-            }
-
             HStack {
                 Text("累计 \(s.stats.totalRequests) 次请求")
                     .font(.system(size: 9))
@@ -234,12 +203,6 @@ struct ServerPanel: View {
                 Spacer()
             }
         }
-    }
-
-    private var slotColor: Color {
-        guard s.stats.cacheMaxSlots > 0 else { return .secondary }
-        let r = Double(s.stats.cacheSlots) / Double(s.stats.cacheMaxSlots)
-        return r >= 1.0 ? .orange : (r > 0.7 ? .yellow : .green)
     }
 
     private var divider: some View {
@@ -286,16 +249,6 @@ struct SettingsView: View {
                     }
                 }
 
-                Toggle(isOn: $draft.includeThinking) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("返回思考内容")
-                        Text("把思考作为 thinking block 返回给客户端，便于观察模型推理过程。")
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .disabled(!draft.enableThinking)
-
                 Divider()
 
                 slider("Temperature", value: $draft.temperature, range: 0...2, step: 0.05,
@@ -317,8 +270,6 @@ struct SettingsView: View {
                         draft.minP = 0; draft.repetitionPenalty = 1.05
                     }
                     Spacer()
-                    Button("保存缓存到磁盘") { s.saveCache() }
-                    Button("清空前缀缓存") { s.clearCache() }
                     Button("应用") { s.apply(draft) }
                         .buttonStyle(.borderedProminent)
                         .disabled(draft == s.config)

@@ -105,7 +105,7 @@ class Stats:
                 "n_tools": len(c.get("tools") or []),
                 "stream": c.get("stream"),
                 "stop_reason": c.get("stop_reason"),
-                "preview": (c.get("rendered_prompt") or "")[:200],
+                "preview": (c.get("preview") or "")[:200],
             }
             for c in items
         ]

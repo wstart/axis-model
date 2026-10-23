@@ -22,8 +22,17 @@ dim()  { printf "  ${DIM}%s${NC}\n" "$1"; }
 say "检查运行环境"
 
 [[ "$(uname -s)" == "Darwin" ]] || die "只支持 macOS"
-[[ "$(uname -m)" == "arm64" ]]  || die "需要 Apple Silicon（MLX 不支持 Intel Mac）"
-ok "macOS $(sw_vers -productVersion) on $(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo Apple Silicon)"
+[[ "$(uname -m)" == "arm64" ]]  || die "需要 Apple Silicon（splash 不支持 Intel Mac）"
+# splash 的 Metal 内核要 M3 起的 GPU 特性，以及 macOS 26.4 起的 Metal 4
+CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo Apple Silicon)"
+if [[ "$CHIP" =~ Apple\ M[12]([^0-9]|$) ]]; then
+    die "$CHIP 不受支持：推理引擎 splash 需要 M3 及以上芯片"
+fi
+OS_VER="$(sw_vers -productVersion)"
+if [[ "$(printf '%s\n26.4\n' "$OS_VER" | sort -V | head -1)" != "26.4" ]]; then
+    die "macOS $OS_VER 过低：推理引擎 splash 需要 macOS 26.4+"
+fi
+ok "macOS $OS_VER on $CHIP"
 
 MEM_GB=$(( $(sysctl -n hw.memsize) / 1073741824 ))
 if (( MEM_GB < 32 )); then
@@ -35,9 +44,7 @@ else
 fi
 
 # Python：必须是真实解释器路径，pyenv shim 在 launchd 下会失败。
-# 优先选已经装了 mlx-lm 的解释器（已有服务在用的那个排最前）：机器上常常同时有
-# Homebrew 与 pyenv 的多个 Python，按版本号挑最新的会挑到一个没装 mlx-lm、
-# 且受 PEP 668 保护装不进去的，而旁边就有一个能用的。
+# 服务本身只用标准库（推理在 splash 自带的 Python 里），已有服务在用的那个排最前。
 PREV_PY=""
 [[ -f "$PLIST_PATH" ]] && PREV_PY="$(grep -oE '<string>[^<]*python[^<]*</string>' "$PLIST_PATH" 2>/dev/null \
                                       | head -1 | sed 's/<[^>]*>//g' || true)"
@@ -49,11 +56,7 @@ for cand in "$PREV_PY" "$(command -v python3.13 || true)" "$(command -v python3.
     ver="$("$real" -c 'import sys; print("%d.%d"%sys.version_info[:2])' 2>/dev/null || echo 0)"
     [[ "$(printf '%s\n3.10\n' "$ver" | sort -V | head -1)" == "3.10" ]] && CANDS+=("$real")
 done
-PY=""
-for c in ${CANDS[@]+"${CANDS[@]}"}; do
-    if "$c" -c "import mlx_lm" 2>/dev/null; then PY="$c"; break; fi
-done
-[[ -n "$PY" || ${#CANDS[@]} -eq 0 ]] || PY="${CANDS[0]}"
+PY="${CANDS[0]:-}"
 [[ -n "$PY" ]] || die "需要 Python 3.10+，请先安装（brew install python@3.12）"
 ok "Python $("$PY" -c 'import sys;print("%d.%d.%d"%sys.version_info[:3])') → $PY"
 
@@ -75,16 +78,15 @@ fi
 # ---------- 2. 依赖 ----------
 say "安装依赖"
 
-if "$PY" -c "import mlx_lm" 2>/dev/null; then
-    ok "mlx-lm $("$PY" -c 'import mlx_lm;print(mlx_lm.__version__)')"
+# 推理引擎 splash（github.com/incoai/splash）：自带 Python 与 Metal 内核，约 75 MB
+SPLASH_ENGINE="/opt/homebrew/opt/splash/libexec/engine/splash"
+if [[ -x "$SPLASH_ENGINE" ]]; then
+    ok "$(/opt/homebrew/bin/splash --version 2>/dev/null || echo splash)"
 else
-    dim "安装 mlx-lm（首次约 1-2 分钟）…"
-    "$PY" -m pip install -q --upgrade pip >/dev/null 2>&1 || true
-    # Homebrew 的 Python 受 PEP 668 保护，直接装会被拒；退回装到用户目录
-    "$PY" -m pip install -q mlx-lm 2>/dev/null \
-        || "$PY" -m pip install -q --user --break-system-packages mlx-lm \
-        || die "mlx-lm 安装失败"
-    ok "mlx-lm 已安装"
+    command -v brew >/dev/null || die "需要 Homebrew 安装推理引擎 splash：https://brew.sh"
+    dim "安装推理引擎 splash…"
+    brew install -q incoai/tap/splash || die "splash 安装失败，试试单独运行 brew install incoai/tap/splash 看报错"
+    ok "$(/opt/homebrew/bin/splash --version 2>/dev/null || echo splash) 已安装"
 fi
 
 if command -v aria2c >/dev/null; then
@@ -109,6 +111,8 @@ find_models() {
             d="$(dirname "$c")"
             ls "$d"/*.safetensors >/dev/null 2>&1 || continue
             ls "$d"/*.aria2 >/dev/null 2>&1 && continue
+            # splash 的草稿模型只配对用，不能单独加载
+            grep -q dflash_config "$c" && continue
             echo "$d"
         done
 }
@@ -142,6 +146,7 @@ else
     fi
     warn "未发现本地模型，将以待命模式启动"
     dim "装好后在菜单栏「模型库」里下载，按你的内存推荐：$SUGGEST"
+    dim "首次加载时会自动下载配套的草稿模型（约 1 GB），splash 靠它提速"
     MODEL_PATH="$MODEL_ROOT/PLACEHOLDER"
 fi
 
@@ -193,7 +198,7 @@ cat > "$PLIST_PATH" <<PLIST
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>15</integer>
-    <!-- 退出时要把缓存写盘，16 槽满载约 34 GB，给足时间 -->
+    <!-- 退出时 splash 要把前缀缓存写盘、释放几十 GB 内存，给足时间 -->
     <key>ExitTimeOut</key><integer>300</integer>
     <key>StandardOutPath</key><string>$HOME/Library/Logs/AxisModel/server.log</string>
     <key>StandardErrorPath</key><string>$HOME/Library/Logs/AxisModel/server.log</string>
@@ -258,6 +263,7 @@ $(printf "${GREEN}${BOLD}安装完成${NC}")
   $(printf "${DIM}卸载：./uninstall.sh${NC}")
 
   没有模型时服务处于待命（图标黄色），先去「模型库」下载一个或「从目录加载」。
-  首次请求需要建立缓存（约 3 分钟），之后每次 1-3 秒。
+  首次请求要预填整段系统提示（3 万 token 约 20 秒），之后同一目录每次不到 1 秒。
+  每个模型家族第一次加载时会自动下载配套的草稿模型（约 1 GB）。
 
 DONE

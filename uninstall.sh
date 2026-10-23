@@ -39,4 +39,6 @@ else
     printf "  ${DIM}模型文件保留（加 --purge 可一并删除）${NC}\n"
 fi
 
+printf "  ${DIM}推理引擎 splash 保留（别的程序也可能在用）：brew uninstall splash 可移除${NC}\n"
+
 printf "\n${GREEN}${BOLD}卸载完成${NC}  仓库目录未动，删掉即可彻底清除。\n\n"

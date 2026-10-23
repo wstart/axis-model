@@ -27,8 +27,13 @@ done
 PY=$(command -v python3)
 if [[ -n "$PY" ]]; then
   echo "  python 版本: $($PY -V 2>&1)"
-  echo "  mlx-lm: $($PY -c 'import mlx_lm;print(mlx_lm.__version__)' 2>&1 | tail -1)"
-  echo "  mlx:    $($PY -c 'import mlx.core as m;print(m.__version__)' 2>&1 | tail -1)"
+fi
+
+S=/opt/homebrew/opt/splash/libexec
+if [[ -x "$S/engine/splash" ]]; then
+  echo "  splash: $(/opt/homebrew/bin/splash --version 2>&1 | tail -1)  ($S)"
+else
+  echo "  splash: ❌ 未安装 → brew install incoai/tap/splash（需 M3+、macOS 26.4+）"
 fi
 
 hr "3. LaunchAgent"
@@ -45,6 +50,7 @@ echo "  提示：第二列是上次退出码，非 0 表示崩溃过"
 
 hr "4. 进程与端口"
 pgrep -fl "server.py" | sed 's/^/  /' || echo "  ❌ 没有 server.py 进程"
+pgrep -fl "server.server" | sed 's/^/  /' || echo "  ❌ 没有 splash 子进程（没加载模型时正常）"
 lsof -nP -iTCP:$PORT -sTCP:LISTEN 2>/dev/null | sed 's/^/  /' || echo "  ❌ 没有进程监听 $PORT"
 
 hr "5. 健康检查"

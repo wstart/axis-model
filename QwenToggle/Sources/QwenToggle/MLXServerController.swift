@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 
-/// 管理自建 MLX 推理服务（启停 + 统计 + 参数）
+/// 管理自建推理服务（启停 + 统计 + 参数）
 @MainActor
 final class MLXServerController: ObservableObject {
 
@@ -101,7 +101,7 @@ final class MLXServerController: ObservableObject {
             log.log(.error, lastError!, detail: "serverDir = \(Target.serverDir)")
             return
         }
-        log.log(.info, "直接启动 MLX 推理服务（未配置 launchd）…",
+        log.log(.info, "直接启动推理服务（未配置 launchd）…",
                 detail: "目录: \(Target.serverDir)\n端口: \(Target.port)")
 
         let p = Process()
@@ -147,7 +147,7 @@ final class MLXServerController: ObservableObject {
             Task { @MainActor in
                 self.process = nil
                 if self.running || self.starting {
-                    self.log.log(.warn, "MLX 服务已退出")
+                    self.log.log(.warn, "推理服务已退出")
                 }
                 self.running = false
                 self.starting = false
@@ -185,24 +185,12 @@ final class MLXServerController: ObservableObject {
             }
             return
         }
-        log.log(.info, "停止 MLX 推理服务")
+        log.log(.info, "停止推理服务")
         process?.terminate()
         process = nil
         running = false
         starting = false
         killByPort()
-    }
-
-    /// 手动把当前前缀缓存写盘，不用停服务
-    func saveCache() {
-        log.log(.info, "保存前缀缓存…")
-        Task.detached(priority: .userInitiated) {
-            let ok = ServerAPI.saveCache()
-            await MainActor.run { [weak self] in
-                self?.log.log(ok ? .success : .warn,
-                              ok ? "前缀缓存已写盘" : "保存失败（服务可能未运行）")
-            }
-        }
     }
 
     private func killByPort() {
@@ -250,8 +238,8 @@ final class MLXServerController: ObservableObject {
                 guard let self else { return }
                 self.apply(h)
                 self.wasRunning = h.ready
-                if h.ready { self.log.log(.info, "检测到 MLX 服务已在运行") }
-                else if h.reachable { self.log.log(.info, "检测到 MLX 服务在待命（未加载模型）") }
+                if h.ready { self.log.log(.info, "检测到推理服务已在运行") }
+                else if h.reachable { self.log.log(.info, "检测到推理服务在待命（未加载模型）") }
             }
         }
     }
@@ -277,7 +265,7 @@ final class MLXServerController: ObservableObject {
                     if let t = self.startedAt {
                         self.modelLoadSeconds = Date().timeIntervalSince(t)
                         self.log.log(.success,
-                            String(format: "MLX 服务就绪，耗时 %.1f 秒", self.modelLoadSeconds ?? 0))
+                            String(format: "推理服务就绪，耗时 %.1f 秒", self.modelLoadSeconds ?? 0))
                         Notifier.post("Axis Model 已启动",
                                       String(format: "%@ · 加载耗时 %.0f 秒", model, self.modelLoadSeconds ?? 0))
                     } else {
@@ -438,15 +426,6 @@ final class MLXServerController: ObservableObject {
                 } else if !changed.isEmpty {
                     self.log.log(.success, "参数已更新", detail: changed.joined(separator: "\n"))
                 }
-            }
-        }
-    }
-
-    func clearCache() {
-        Task.detached(priority: .userInitiated) {
-            let ok = ServerAPI.clearCache()
-            await MainActor.run { [weak self] in
-                self?.log.log(ok ? .success : .warn, ok ? "前缀缓存已清空" : "清空缓存失败")
             }
         }
     }

@@ -328,11 +328,6 @@ struct MenuView: View {
                 Text(s.running ? "模型内存" : "系统 wired")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
-                if s.running && s.stats.mlxCacheGB > 0.1 {
-                    Text("+\(String(format: "%.1f", s.stats.mlxCacheGB))G 可回收")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.tertiary)
-                }
                 Spacer()
                 Text(memText)
                     .font(.system(size: 11, design: .monospaced))
@@ -350,8 +345,8 @@ struct MenuView: View {
         }
     }
 
-    /// 服务在跑时显示 MLX 的真实占用；否则退回系统 wired。
-    /// 系统 wired 不反映 MLX 的统一内存分配，只能当粗略参考。
+    /// 服务在跑时显示 splash 的真实占用；否则退回系统 wired。
+    /// 系统 wired 不反映 Metal 的统一内存分配，只能当粗略参考。
     private var memText: String {
         if s.running, s.stats.mlxActiveGB > 0 {
             let total = s.stats.systemTotalGB > 0 ? s.stats.systemTotalGB : c.totalGB

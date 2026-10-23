@@ -1,28 +1,20 @@
 import Foundation
 
-/// 自建 MLX 服务的运行时数据
+/// 推理服务的运行时数据
 struct ServerStats: Sendable, Equatable {
     var rpm: Double = 0
     var tpmIn: Int = 0
     var tpmOut: Int = 0
     var tpmTotal: Int = 0
     var cacheHitRate: Double = 0
-    var cacheHits: Int = 0
-    var cacheMisses: Int = 0
     var totalRequests: Int = 0
     var totalIn: Int = 0
     var totalOut: Int = 0
     var uptime: Double = 0
     var windowRequests: Int = 0
-    var cacheSlots: Int = 0        // 已占用的缓存槽
-    var cacheMaxSlots: Int = 0     // 槽位上限
-    var cacheEvictions: Int = 0
-    var cachedTokensTotal: Int = 0
-    // MLX 用统一内存，分配不计入系统 wired，必须读服务进程内部的计数
-    var mlxActiveGB: Double = 0     // 模型权重 + KV cache
-    var mlxCacheGB: Double = 0      // 分配器缓存，可回收
+    // splash 的 Metal 分配不计入系统 wired，必须读它自己的计数
+    var mlxActiveGB: Double = 0     // 模型权重 + 草稿 + KV cache
     var mlxPeakGB: Double = 0       // 历史峰值
-    var processRssGB: Double = 0
     var systemTotalGB: Double = 0
 }
 
@@ -35,7 +27,6 @@ struct SamplingConfig: Sendable, Equatable {
     var maxTokens: Int = 4096
     /// 与服务端默认值保持一致，否则首次同步会互相覆盖
     var enableThinking: Bool = false
-    var includeThinking: Bool = false
 
     var asJSON: [String: Any] {
         [
@@ -46,7 +37,6 @@ struct SamplingConfig: Sendable, Equatable {
             "repetition_penalty": repetitionPenalty,
             "max_tokens": maxTokens,
             "enable_thinking": enableThinking,
-            "include_thinking": includeThinking,
         ]
     }
 }
@@ -192,21 +182,13 @@ enum ServerAPI {
         s.tpmOut = j["tpm_out"] as? Int ?? 0
         s.tpmTotal = j["tpm_total"] as? Int ?? 0
         s.cacheHitRate = j["cache_hit_rate"] as? Double ?? 0
-        s.cacheHits = j["cache_hits"] as? Int ?? 0
-        s.cacheMisses = j["cache_misses"] as? Int ?? 0
         s.totalRequests = j["total_requests"] as? Int ?? 0
         s.totalIn = j["total_in"] as? Int ?? 0
         s.totalOut = j["total_out"] as? Int ?? 0
         s.uptime = j["uptime"] as? Double ?? 0
         s.windowRequests = j["window_requests"] as? Int ?? 0
-        s.cacheSlots = j["cache_slots"] as? Int ?? 0
-        s.cacheMaxSlots = j["cache_max_slots"] as? Int ?? 0
-        s.cacheEvictions = j["cache_evictions"] as? Int ?? 0
-        s.cachedTokensTotal = j["cached_tokens_in_cache"] as? Int ?? 0
         s.mlxActiveGB = j["mlx_active_gb"] as? Double ?? 0
-        s.mlxCacheGB = j["mlx_cache_gb"] as? Double ?? 0
         s.mlxPeakGB = j["mlx_peak_gb"] as? Double ?? 0
-        s.processRssGB = j["process_rss_gb"] as? Double ?? 0
         s.systemTotalGB = j["system_total_gb"] as? Double ?? 0
         return s
     }
@@ -221,7 +203,6 @@ enum ServerAPI {
         c.repetitionPenalty = j["repetition_penalty"] as? Double ?? c.repetitionPenalty
         c.maxTokens = j["max_tokens"] as? Int ?? c.maxTokens
         c.enableThinking = j["enable_thinking"] as? Bool ?? c.enableThinking
-        c.includeThinking = j["include_thinking"] as? Bool ?? c.includeThinking
         return c
     }
 
@@ -229,15 +210,6 @@ enum ServerAPI {
     static func updateConfig(_ c: SamplingConfig) -> [String] {
         guard let j = post("/config", c.asJSON) else { return [] }
         return j["changed"] as? [String] ?? []
-    }
-
-    static func clearCache() -> Bool {
-        post("/cache/clear", [:])?["ok"] as? Bool ?? false
-    }
-
-    /// 把前缀缓存写盘，重启后可直接恢复
-    static func saveCache() -> Bool {
-        post("/cache/save", [:], timeout: 120)?["ok"] as? Bool ?? false
     }
 
     /// 扫描到的可用模型 + 当前在用的
@@ -410,7 +382,7 @@ extension ServerAPI {
     static func hubResolve(_ text: String) -> (repo: String, info: HubRepoInfo, error: String?) {
         let r = postDetailed("/hub/resolve", ["repo": text], timeout: 30)
         guard let j = r.json else {
-            return ("", HubRepoInfo(), r.error ?? "服务无响应（确认 MLX 服务在运行）")
+            return ("", HubRepoInfo(), r.error ?? "服务无响应（确认推理服务在运行）")
         }
         if let err = j["error"] as? String { return ("", HubRepoInfo(), err) }
         return (j["repo"] as? String ?? "",
@@ -425,7 +397,7 @@ extension ServerAPI {
         // 统统变成 nil，上层只能报「无响应」，出问题毫无线索。
         let r = postDetailed("/hub/download", ["repo": repo], timeout: 60)
         guard let j = r.json else {
-            return "启动失败：\(r.error ?? "服务无响应，确认 MLX 服务在运行")"
+            return "启动失败：\(r.error ?? "服务无响应，确认推理服务在运行")"
         }
         if (j["ok"] as? Bool) == true { return "已开始下载 \(repo)" }
         return (j["error"] as? String) ?? "下载启动失败（服务端未说明原因）"

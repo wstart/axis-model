@@ -4,7 +4,7 @@ import SwiftUI
 
 /// 自建服务的配置。
 enum Target {
-    // 自建 MLX 服务。应用装在 /Applications 后不知道仓库在哪，
+    // 自建推理服务。应用装在 /Applications 后不知道仓库在哪，
     // 服务代码目录、模型目录、解释器由 install.sh 写进 defaults（域 local.axismodel）。
     private static let d = UserDefaults.standard
     static var serverDir: String { d.string(forKey: "serverDir") ?? "" }
