@@ -214,11 +214,16 @@ class Handler(BaseHTTPRequestHandler):
             # 以及 owner/repo/子目录（仓库把多个量化版本分目录放时只取其一）
             repo, subdir = hub.parse_repo_ref(body.get("repo") or "")
             subdir = body.get("subdir") or subdir
+            # GGUF 仓库一个量化版本一份完整模型（27B 的整仓 472 GB），只下选中的那个
+            variant = body.get("variant") or ""
             if not repo or "/" not in repo:
                 self._json({"ok": False,
                             "error": "需要 owner/name 形式，或直接粘贴模型页链接"}, 400)
                 return
-            self._json(backend.start_download(repo, subdir))
+            if "/" in variant or variant.startswith("."):
+                self._json({"ok": False, "error": f"版本名不对：{variant}"}, 400)
+                return
+            self._json(backend.start_download(repo, subdir, variant))
             return
 
         if path == "/hub/resolve":

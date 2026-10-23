@@ -94,18 +94,18 @@ def discover_models(roots: list[str]) -> list[dict[str, Any]]:
     return found
 
 
-def start_download(repo: str, subdir: str = "") -> dict[str, Any]:
+def start_download(repo: str, subdir: str = "", variant: str = "") -> dict[str, Any]:
     """开始下载，体积在后台补查。
 
     不在这里同步查 repo_info：那是一次网络往返，大仓库（如 73 个文件、
     159 GB）会拖到客户端超时，而 hfgrab 启动后自己就会查元数据。
     体积拿不到也不影响下载，只是进度条少个分母。
     """
-    r = DOWNLOADER.start(repo, 0.0, subdir=subdir)
+    r = DOWNLOADER.start(repo, 0.0, subdir=subdir, variant=variant)
     if r.get("ok"):
-        def _fill_size(rp: str = repo, sd: str = subdir):
+        def _fill_size(rp: str = repo, sd: str = subdir, v: str = variant):
             try:
-                gb = hub.repo_info(rp, subdir=sd).get("size_gb", 0.0)
+                gb = hub.repo_info(rp, subdir=sd, variant=v).get("size_gb", 0.0)
                 if gb and DOWNLOADER.state.get("repo") == rp:
                     DOWNLOADER.state["total_gb"] = gb
                     print(f"[下载] 体积已确认 {rp}: {gb} GB", flush=True)
