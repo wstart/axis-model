@@ -10,6 +10,8 @@ LOG="$HOME/Library/Logs/AxisModel/server.log"
 [[ -f "$LOG" ]] || LOG="$HOME/Library/Logs/QwenToggle/mlxserver.log"
 
 hr() { printf '\n──────── %s ────────\n' "$1"; }
+# 取 JSON 里的一个字段，取不到为空（plutil 系统自带）
+jget() { printf '%s' "$1" | plutil -extract "$2" raw -o - - 2>/dev/null; }
 
 echo "axis-model 诊断  $(date '+%F %T')"
 
@@ -31,7 +33,11 @@ fi
 
 S=/opt/homebrew/opt/splash/libexec
 if [[ -x "$S/engine/splash" ]]; then
-  echo "  splash: $(/opt/homebrew/bin/splash --version 2>&1 | tail -1)  ($S)"
+  SV=$(/opt/homebrew/bin/splash --version 2>&1 | tail -1)
+  echo "  splash: $SV  ($S)"
+  V=$(echo "$SV" | grep -oE '[0-9]+(\.[0-9]+)+' | head -1)
+  [[ "$(printf '%s\n1.4.0\n' "${V:-0}" | sort -V | head -1)" == "1.4.0" ]] \
+    || echo "  ❌ 低于本项目要求的 1.4.0 → brew upgrade incoai/tap/splash"
 else
   echo "  splash: ❌ 未安装 → brew install incoai/tap/splash（需 M3+、macOS 26.4+）"
 fi
@@ -57,9 +63,38 @@ hr "5. 健康检查"
 H=$(curl -s --max-time 5 "http://127.0.0.1:$PORT/health" 2>&1)
 if [[ -n "$H" ]]; then
   echo "  $H"
-  [[ "$H" == *standby* ]] && echo "  → 服务活着但没加载模型（待命）。在「模型库」下载一个即可。"
+  case "$(jget "$H" status)" in
+    standby) echo "  → 服务活着但没加载模型（待命），原因看 error；没有模型就在「模型库」下载一个。" ;;
+    loading) echo "  → 正在加载模型（27B 首次约 90 秒，之后约 15 秒）。" ;;
+  esac
 else
   echo "  ❌ 连不上 http://127.0.0.1:$PORT"
+fi
+
+# splash 子进程监听在对外端口 +1，只接本机
+SPLASH_PORT=$((PORT + 1))
+echo "  --- splash :$SPLASH_PORT ---"
+echo "  /ready: HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$SPLASH_PORT/ready")（200=就绪，503=没就绪或内存告急，000=没在监听）"
+ST=$(curl -s --max-time 5 "http://127.0.0.1:$SPLASH_PORT/status" 2>/dev/null)
+if [[ -n "$ST" ]]; then
+  echo "  ready: $(jget "$ST" ready)   thermal_state: $(jget "$ST" thermal_state)（serious/critical 会降频变慢）"
+  # recovering=引擎在重启，stopped=splash 多次失败后不再重启，error 是原因
+  echo "  transport: $(printf '%s' "$ST" | plutil -extract transport json -o - - 2>/dev/null)"
+else
+  echo "  /status 无应答"
+fi
+
+# 当前模型能否被 splash 加载。GGUF 的检查要先从文件头推出配置，这里跳过
+MP=$(jget "$H" model_path)
+if [[ -z "$MP" ]]; then
+  echo "  当前模型: /health 里没有 model_path，跳过 model-check"
+elif [[ "$MP" == *.gguf ]] || ls "$MP"/*.gguf >/dev/null 2>&1; then
+  echo "  当前模型: ${MP}（GGUF，跳过 model-check）"
+elif [[ -x "$S/engine/splash" ]]; then
+  echo "  当前模型: $MP"
+  echo "  model-check: $("$S/engine/splash" model-check mlx-affine none "$MP/config.json" 2>&1)"
+  grep -qE '"model_type"[[:space:]]*:[[:space:]]*"[^"]*_mtp"' "$MP/config.json" 2>/dev/null \
+    && echo "  ❌ 这是 MTP 头：能过 model-check，但不能单独加载"
 fi
 
 hr "6. plist 里的路径是否真的存在"
@@ -90,7 +125,13 @@ for R in "$HOME/Desktop/model" "$AXIS_MODEL_ROOT"; do
     inc=""; ls "$d"/*.aria2 >/dev/null 2>&1 && inc="  ⚠️ 有 .aria2 残留=下载未完成"
     echo "    $(basename "$d")  $(du -sh "$d" 2>/dev/null | cut -f1)$inc"
   done
-  find "$R" -maxdepth 2 -name config.json -not -path '*/.*' 2>/dev/null | grep -q . \
+  # GGUF 模型没有 config.json：按目录里名字不含 mmproj 的 .gguf 找
+  find "$R" -mindepth 2 -maxdepth 2 -name '*.gguf' -not -iname '*mmproj*' -not -path '*/.*' 2>/dev/null \
+    | while read -r g; do dirname "$g"; done | sort -u | while read -r d; do
+    inc=""; ls "$d"/*.aria2 >/dev/null 2>&1 && inc="  ⚠️ 有 .aria2 残留=下载未完成"
+    echo "    $(basename "$d")  $(du -sh "$d" 2>/dev/null | cut -f1)  GGUF$inc"
+  done
+  find "$R" -maxdepth 2 \( -name config.json -o -name '*.gguf' \) -not -path '*/.*' 2>/dev/null | grep -q . \
     || echo "    (没有完整模型)"
 done
 
