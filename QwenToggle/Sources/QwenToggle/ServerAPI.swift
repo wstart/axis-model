@@ -121,7 +121,8 @@ struct RequestSummary: Identifiable, Sendable, Equatable {
     let outputTokens: Int
     let cachedTokens: Int
     let duration: Double
-    let tps: Double
+    let ttft: Double?          // 首字延迟（秒）；旧服务没有、或没生成就结束时为 nil
+    let decodeTps: Double?     // 纯生成阶段的速度，不含预填
     let nMessages: Int
     let nTools: Int
     let stopReason: String
@@ -340,7 +341,8 @@ enum ServerAPI {
                 outputTokens: d["output_tokens"] as? Int ?? 0,
                 cachedTokens: d["cached_tokens"] as? Int ?? 0,
                 duration: d["duration"] as? Double ?? 0,
-                tps: d["tps"] as? Double ?? 0,
+                ttft: d["ttft"] as? Double,
+                decodeTps: d["decode_tps"] as? Double,
                 nMessages: d["n_messages"] as? Int ?? 0,
                 nTools: d["n_tools"] as? Int ?? 0,
                 stopReason: d["stop_reason"] as? String ?? "",
