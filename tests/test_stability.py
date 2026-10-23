@@ -116,7 +116,7 @@ def test_stream_client_disconnect_cancels_upstream(proxy, fake_splash):
     fake_splash.mode = "slow"
     s = socket.create_connection(("127.0.0.1", proxy))
     data = json.dumps({"stream": True, "messages": [{"role": "user", "content": "x"}]}).encode()
-    s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n"
+    s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
               b"Content-Length: %d\r\n\r\n%s" % (len(data), data))
     buf = b""
     while b"ping" not in buf:
@@ -211,7 +211,7 @@ def test_client_reset_after_response_is_not_logged(proxy, capsys):
     等下一个请求时会读到 RST。这不是错误，不该往日志里打一整段 traceback。"""
     s = socket.create_connection(("127.0.0.1", proxy))
     data = json.dumps({"messages": [{"role": "user", "content": "x"}]}).encode()
-    s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: t\r\nContent-Type: application/json\r\n"
+    s.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
               b"Content-Length: %d\r\n\r\n%s" % (len(data), data))
     assert s.recv(65536)
     # SO_LINGER 为 0 时 close 直接发 RST

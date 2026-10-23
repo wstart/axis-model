@@ -71,6 +71,8 @@ def memory_stats() -> dict[str, Any]:
 # ---------------- HTTP ----------------
 
 ENGINE: backend.Backend | None = None
+# 只服务本机：Host 必须是这几个名字之一（端口为本服务端口或省略）
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -117,6 +119,39 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"%X\r\n%s\r\n" % (len(data), data))
         self.wfile.flush()
 
+    def _refused(self, path: str) -> bool:
+        """拒绝本机程序以外的访问，已回错误时返回 True。本服务没有鉴权，防的是网页：
+
+        - Host 必须是本机名：网页把自己的域名重绑到 127.0.0.1（DNS 重绑定）后，
+          浏览器发来的 Host 仍是那个域名，靠这一条挡住它读 /contexts 等
+        - 带 Origin 的只认本服务自己的页面（网页聊天）：别的网页跨站发请求，
+          浏览器都会带上它的 Origin
+        - POST 必须是 application/json：网页不经预检就能跨站发出的 POST 只能是
+          text/plain、表单这几种类型，挡住它切模型、触发下载
+        """
+        port = self.server.server_address[1]
+        hosts = self.headers.get_all("Host") or []
+        host = hosts[0].strip().lower() if len(hosts) == 1 else ""
+        name, sep, p = host.rpartition(":")
+        if not (host in LOCAL_HOSTS or (sep and name in LOCAL_HOSTS and p == str(port))):
+            self._error(path, 403, "permission_error",
+                        f"拒绝访问：Host「{', '.join(hosts) or '缺失'}」不是本机地址，"
+                        f"本服务只接受 127.0.0.1、localhost 或 [::1]（端口 {port}）")
+            return True
+        origins = self.headers.get_all("Origin") or []
+        if origins and (len(origins) > 1 or origins[0].strip().lower() not in (
+                f"http://127.0.0.1:{port}", f"http://localhost:{port}")):
+            self._error(path, 403, "permission_error",
+                        f"拒绝访问：不接受来自 {', '.join(origins)} 的网页请求，"
+                        f"只接受本服务自己的页面（http://127.0.0.1:{port}）")
+            return True
+        ctype = (self.headers.get("Content-Type") or "").strip()
+        if self.command == "POST" and not ctype.lower().startswith("application/json"):
+            self._error(path, 415, "invalid_request_error",
+                        f"POST 请求的 Content-Type 必须是 application/json（收到：{ctype or '无'}）")
+            return True
+        return False
+
     def _client_gone(self) -> bool:
         """客户端是否已断开。响应写完之前客户端不会再发数据，
         所以连接变得可读只可能是对端关闭（读到 EOF 或被重置）。"""
@@ -131,6 +166,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         assert ENGINE
         path = self.path.split("?")[0]
+        if self._refused(path):
+            return
         if path == "/health":
             self._json({"status": "ok" if ENGINE.ready else "standby",
                         "model": ENGINE.model_id if ENGINE.ready else "",
@@ -183,7 +220,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         assert ENGINE
         path = self.path.split("?")[0]
+        # 先把请求体读完再检查：拒绝后连接还要接着用，不能把没读的字节留在上面
         body = self._body()
+        if self._refused(path):
+            return
 
         if path in proxy.FORWARD:
             # 待命模式下推理接口一律 503，管理接口（下载、切换模型）照常
