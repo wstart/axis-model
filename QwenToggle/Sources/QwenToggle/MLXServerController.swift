@@ -396,6 +396,8 @@ final class MLXServerController: ObservableObject {
     /// 服务被 launchd 拉起、崩溃重启、引擎自动恢复、等草稿后自动切换，这些时刻
     /// 用户多半不在看面板，只能靠日志和通知交代
     private func announce(from old: ServicePhase, to new: ServicePhase) {
+        // 停止失败或超时、状态退回原样：stop / apply 里已经记过，别再报「服务已恢复」
+        if old == .stopping && (new == .running || new == .standby) { return }
         let model = health.model
         let wasUp: Bool = [ServicePhase.running, .standby, .switching, .recovering].contains(old)
         switch new {
@@ -436,8 +438,9 @@ final class MLXServerController: ObservableObject {
             refreshModels()
         case .starting, .stopped:
             // 从停止中落定、启动超时都已在 apply 里记过；这里只管服务自己掉线
-            // （崩溃、被 launchd 重新拉起）
-            if wasUp {
+            // （崩溃、被 launchd 重新拉起）。服务还应答着（待命时加载模型，新服务可能
+            // 报 startup）不算中断
+            if wasUp && !health.reachable {
                 log.log(.warn, "服务连接中断", detail: "正在重启或已停止，恢复后会自动接上")
                 Notifier.post("Axis Model 连接中断", "服务已退出或正在重启，恢复后会自动接上")
             }
