@@ -10,13 +10,25 @@ struct HubView: View {
     @State private var input = ""
     @State private var message: String?
     @State private var isError = false
-    @State private var localMessage: String?
+    @State private var resolving = false
+    @State private var choice: VariantChoice?
+    @State private var localResult: Receipt?
 
-    private let presets: [(String, String, String)] = [
-        ("Qwen3.6-35B-A3B-8bit", "mlx-community/Qwen3.6-35B-A3B-8bit", "37 GB · MoE 激活3B · 推荐"),
-        ("Qwen3.6-35B-A3B-4bit", "mlx-community/Qwen3.6-35B-A3B-4bit", "20 GB · 内存紧张时选"),
-        ("Qwen3.8-27B-4bit", "mlx-community/Qwen3.8-27B-4bit", "16 GB · dense，较慢但新"),
+    /// splash 能跑的模型，按推荐顺序：(名称, 仓库, GGUF 版本, 说明)。版本为空的是 MLX 仓库
+    private let presets: [(String, String, String, String)] = [
+        ("Qwen3.8-27B · UD-Q4_K_XL", "unsloth/Qwen3.8-27B-GGUF", "UD-Q4_K_XL",
+         "Unsloth 27B · 17.6GB · 能看图 · 推荐"),
+        ("Qwen3.6-35B-A3B-8bit", "mlx-community/Qwen3.6-35B-A3B-8bit", "", "更快 · 36.8GB"),
     ]
+
+    /// 粘贴的是 GGUF 仓库时，待用户挑选的量化版本
+    private struct VariantChoice: Equatable {
+        let repo: String
+        let variants: [GGUFVariant]
+        let hasMMProj: Bool
+    }
+
+    private var busy: Bool { resolving || s.download.running }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -43,25 +55,25 @@ struct HubView: View {
         VStack(alignment: .leading, spacing: 9) {
             Label("下载模型", systemImage: "arrow.down.circle")
                 .font(.system(size: 13, weight: .semibold))
-            Text("输入模型名或粘贴 hf-mirror / ModelScope 链接，回车直接开始下载")
+            Text("输入模型名或粘贴 hf-mirror / ModelScope 链接，回车开始下载。GGUF 仓库会先列出各量化版本供选择；配套的草稿模型会自动下载")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
                 TextField("mlx-community/Qwen3.6-35B-A3B-8bit", text: $input)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 12))
-                    .onSubmit { startDownload() }
+                    .onSubmit { submit(input) }
                 Button {
                     if let c = NSPasteboard.general.string(forType: .string) {
                         input = c.trimmingCharacters(in: .whitespacesAndNewlines)
-                        startDownload()
+                        submit(input)
                     }
                 } label: { Image(systemName: "doc.on.clipboard") }
                     .help("粘贴并立即下载")
-                Button("下载") { startDownload() }
+                Button("下载") { submit(input) }
                     .buttonStyle(.borderedProminent)
-                    .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty
-                              || s.download.running)
+                    .disabled(input.trimmingCharacters(in: .whitespaces).isEmpty || busy)
             }
 
             if s.download.running {
@@ -74,25 +86,57 @@ struct HubView: View {
                     .foregroundStyle(isError ? .orange : .green)
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if let ch = choice {
+                variantList(ch)
+            }
         }
     }
 
-    // MARK: 常用模型
+    /// GGUF 仓库的量化版本列表：标出体积，splash 不支持的置灰并写明原因
+    private func variantList(_ ch: VariantChoice) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("这是 GGUF 仓库，选一个量化版本下载"
+                 + (ch.hasMMProj ? "（带视觉投影 mmproj，下载后能看图）" : ""))
+                .font(.system(size: 11, weight: .medium))
+            ForEach(ch.variants) { v in
+                HStack(spacing: 10) {
+                    Text(v.name)
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    Text(String(format: "%.1f GB", v.sizeGB))
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                    if !v.supported {
+                        Text(v.reason.isEmpty ? "splash 不支持" : v.reason)
+                            .font(.system(size: 10)).foregroundStyle(.secondary)
+                            .lineLimit(1).truncationMode(.tail)
+                    }
+                    Spacer()
+                    Button("下载") { download(ch.repo, variant: v.name) }
+                        .controlSize(.small)
+                        .disabled(!v.supported || busy)
+                }
+                .opacity(v.supported ? 1 : 0.45)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.07)))
+    }
+
+    // MARK: 推荐模型
 
     private var presetSection: some View {
         VStack(alignment: .leading, spacing: 9) {
-            Label("常用模型", systemImage: "star")
+            Label("推荐模型", systemImage: "star")
                 .font(.system(size: 13, weight: .semibold))
-            ForEach(presets, id: \.1) { name, repo, desc in
+            ForEach(presets, id: \.1) { name, repo, variant, desc in
                 HStack(spacing: 10) {
                     VStack(alignment: .leading, spacing: 1) {
                         Text(name).font(.system(size: 12, weight: .medium))
                         Text(desc).font(.system(size: 10)).foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Button("下载") { input = repo; startDownload() }
+                    Button("下载") { input = repo; submit(repo, preferVariant: variant) }
                         .controlSize(.small)
-                        .disabled(s.download.running)
+                        .disabled(busy)
                 }
                 .padding(.vertical, 3)
             }
@@ -117,11 +161,11 @@ struct HubView: View {
                 if s.switching { ProgressView().controlSize(.small) }
                 Spacer()
             }
-            if let m = localMessage {
-                Text(m)
+            if let r = localResult {
+                // 颜色看服务端给的 ok / pending，不在文案里找「失败」
+                Text(r.text)
                     .font(.system(size: 11))
-                    .foregroundStyle(m.contains("失败") || m.contains("缺少") || m.contains("不")
-                                     ? .orange : .green)
+                    .foregroundStyle(r.kind == .failed ? Color.orange : r.kind == .pending ? .blue : .green)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -130,14 +174,14 @@ struct HubView: View {
     private func pickAndLoad() {
         let panel = NSOpenPanel()
         panel.title = "选择模型目录"
-        panel.message = "选择包含 config.json 与 .safetensors 的 MLX 模型目录"
+        panel.message = "选择模型目录：MLX 含 config.json 与 .safetensors，GGUF 含 .gguf 文件"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory() + "/Desktop")
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        localMessage = "检查中…"
-        s.loadFromPath(url.path) { msg in localMessage = msg }
+        localResult = Receipt(kind: .pending, text: "检查中…")
+        s.loadFromPath(url.path) { r in localResult = r }
     }
 
     // MARK: 说明
@@ -155,8 +199,12 @@ struct HubView: View {
             }
             .buttonStyle(.link)
             Text("""
-            在镜像站搜索时加上 mlx 关键词，只有 MLX 格式（含 config.json 与 \
-            safetensors）才能被本服务加载。GGUF 格式不支持。
+            MLX 格式（含 config.json 与 safetensors）和 GGUF 格式都能加载。GGUF 仓库通常把\
+            十几个量化版本放在一起，粘贴链接后只选一个下载，不会整仓拉取。能否运行以 splash \
+            是否支持该模型家族为准，模型列表里不支持的会置灰并写明原因。
+
+            每个模型家族要配一个专门的草稿模型（1–4 GB）做推测解码：第一次加载时自动下载，\
+            下完自动切换，不用自己找。
 
             选量化档位：内存 64GB 以上选 8bit，代码任务质量明显好于 4bit；\
             MoE 架构（名字里带 A3B）比同尺寸 dense 快数倍。
@@ -181,19 +229,56 @@ struct HubView: View {
 
     // MARK: 动作
 
-    /// 直接开下，不做前置校验——hfgrab 自己会查元数据、算体积、
-    /// 遇到卡死会重启续传；仓库不存在时它也会报错，没必要多一次往返。
-    private func startDownload() {
-        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+    /// 先问服务端仓库是什么格式：GGUF 仓库通常放着十几个量化版本，整仓下载动辄上百 GB，
+    /// 必须先选一个。MLX 仓库照旧直接开下。
+    /// preferVariant：推荐列表里指定的版本，查到且支持就直接下这个
+    private func submit(_ raw: String, preferVariant: String = "") {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
+        choice = nil
+        message = "正在查询仓库…"
+        isError = false
+        resolving = true
+        Task.detached(priority: .userInitiated) {
+            let r = ServerAPI.hubResolve(text)
+            await MainActor.run {
+                resolving = false
+                if r.error == nil && r.info.format == "gguf" {
+                    if let v = r.info.variants.first(where: {
+                        $0.supported && $0.name.caseInsensitiveCompare(preferVariant) == .orderedSame
+                    }) {
+                        download(r.repo, variant: v.name)
+                    } else if r.info.variants.isEmpty {
+                        download(r.repo, variant: "")       // 仓库里只有一个版本
+                    } else {
+                        choice = VariantChoice(repo: r.repo, variants: r.info.variants,
+                                               hasMMProj: r.info.hasMMProj)
+                        message = nil
+                    }
+                } else if !preferVariant.isEmpty {
+                    // 推荐的是 GGUF 版本，却没拿到版本列表：旧版服务不认识 GGUF，
+                    // 这时不带版本去下，会把仓库里所有量化都拉下来
+                    message = r.error ?? "当前推理服务不支持 GGUF，请先更新到最新版"
+                    isError = true
+                } else {
+                    // MLX 仓库、旧版服务（不报格式）或查询失败（网络抖动）：照旧直接开下。
+                    // hfgrab 自己会查元数据、算体积，仓库不存在时它也会报错
+                    download(r.error == nil && !r.repo.isEmpty ? r.repo : text, variant: "")
+                }
+            }
+        }
+    }
+
+    private func download(_ repo: String, variant: String) {
         message = "正在启动…"
         isError = false
-        LogStore.shared.log(.info, "开始下载：\(text)")
+        LogStore.shared.log(.info, "开始下载：\(repo)" + (variant.isEmpty ? "" : "（\(variant)）"))
         Task.detached(priority: .userInitiated) {
-            let r = ServerAPI.hubDownload(text)
+            let r = ServerAPI.hubDownload(repo, variant: variant)
             await MainActor.run {
                 message = r
                 isError = !r.contains("已开始")
+                if !isError { choice = nil }
                 LogStore.shared.log(isError ? .error : .success, r)
             }
         }

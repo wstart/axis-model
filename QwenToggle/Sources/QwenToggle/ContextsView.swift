@@ -18,6 +18,8 @@ struct ContextsView: View {
         }
         .frame(minWidth: 780, minHeight: 480)
         .onAppear { s.refreshContexts() }
+        // 累计请求数随 2 秒一次的轮询更新：变了就说明有请求刚完成，窗口开着时自动跟上
+        .onChange(of: s.stats.totalRequests) { _, _ in s.refreshContexts() }
     }
 
     // MARK: 列表
@@ -94,8 +96,15 @@ struct ContextsView: View {
                 }
                 Label("\(c.outputTokens)", systemImage: "arrow.up")
                     .font(.system(size: 9)).foregroundStyle(.purple)
-                Text(String(format: "%.0f t/s", c.tps))
-                    .font(.system(size: 9)).foregroundStyle(.tertiary)
+                // 首字时间和纯生成速度分开看：总 t/s 把预填也算进去，长上下文时看不出是哪段慢
+                if let t = c.ttft {
+                    Text("首字 " + ServerPanel.secondsText(t))
+                        .font(.system(size: 9)).foregroundStyle(.tertiary)
+                }
+                if let d = c.decodeTps {
+                    Text(String(format: "生成 %.0f t/s", d))
+                        .font(.system(size: 9)).foregroundStyle(.tertiary)
+                }
             }
             Text(c.preview.replacingOccurrences(of: "\n", with: " ").prefix(70) + "…")
                 .font(.system(size: 9))
@@ -147,7 +156,7 @@ struct ContextsView: View {
                         .font(.system(size: 24)).foregroundStyle(.tertiary)
                     Text("选择左侧的请求查看完整内容")
                         .font(.system(size: 11)).foregroundStyle(.secondary)
-                    Text("包含客户端发来的原始 messages / system / tools、\n渲染后送进模型的最终 prompt、模型原始输出")
+                    Text("包含客户端发来的原始 messages / system / tools 与模型原始输出")
                         .font(.system(size: 10)).foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
                     Spacer()

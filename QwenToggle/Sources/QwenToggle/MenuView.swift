@@ -15,6 +15,7 @@ struct MenuView: View {
             }
             Divider().padding(.vertical, 10)
             ServerPanel(s: s)
+            if let e = s.lastError { errorRow(e) }
             Divider().padding(.vertical, 10)
             // 系统级功能入口，做成图标格子，比一行小字醒目得多
             ActionGrid(s: s)
@@ -25,35 +26,10 @@ struct MenuView: View {
             Divider().padding(.vertical, 10)
             lmStudioSection
             Divider().padding(.vertical, 10)
-            loginItemRow
-            Divider().padding(.vertical, 10)
             footer
         }
         .padding(14)
         .frame(width: 330)
-        .onAppear { loginItemOn = LoginItem.enabled }
-    }
-
-    // MARK: 登录项
-
-    @State private var loginItemOn = false
-
-    /// 推理服务由 launchd 开机自启，但菜单栏应用不是——没有它就看不到状态、
-    /// 停不了服务。首次启动已自动注册，这里给个开关让用户能关掉。
-    private var loginItemRow: some View {
-        HStack {
-            Text("登录时启动菜单栏应用")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-            Spacer()
-            Toggle("", isOn: $loginItemOn)
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .labelsHidden()
-                .onChange(of: loginItemOn) { _, on in
-                    if !LoginItem.set(on) { loginItemOn = LoginItem.enabled }
-                }
-        }
     }
 
     // MARK: 更新
@@ -138,6 +114,7 @@ struct MenuView: View {
             if showLMStudio {
                 serverRow
                 modelCard
+                if let e = c.lastError { errorRow(e) }
                 if s.running && (c.serverOn || c.modelLoaded) {
                     Text("两个后端都占着 1234 端口，同时开会冲突")
                         .font(.system(size: 9))
@@ -347,12 +324,13 @@ struct MenuView: View {
 
     /// 服务在跑时显示 splash 的真实占用；否则退回系统 wired。
     /// 系统 wired 不反映 Metal 的统一内存分配，只能当粗略参考。
+    /// 一律按 GiB：128GB 的机器总量显示 128，十进制会显示成 137
     private var memText: String {
         if s.running, s.stats.mlxActiveGB > 0 {
             let total = s.stats.systemTotalGB > 0 ? s.stats.systemTotalGB : c.totalGB
-            return String(format: "%.1f / %.0f GB", s.stats.mlxActiveGB, total)
+            return String(format: "%.1f / %.0f GiB", s.stats.mlxActiveGB, total)
         }
-        return String(format: "%.1f / %.0f GB", c.wiredGB, c.totalGB)
+        return String(format: "%.1f / %.0f GiB", c.wiredGB, c.totalGB)
     }
 
     private var ratio: Double {
