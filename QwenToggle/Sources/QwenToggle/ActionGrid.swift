@@ -18,7 +18,7 @@ struct ActionGrid: View {
                 s.refreshContexts()
                 openWindow(id: "contexts")
             }
-            item("参数", "slider.horizontal.3", .purple) {
+            item("设置", "slider.horizontal.3", .purple) {
                 openWindow(id: "settings")
             }
             item("日志", "list.bullet.rectangle.portrait", .green) {

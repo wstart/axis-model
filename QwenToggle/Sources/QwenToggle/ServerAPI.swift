@@ -23,7 +23,6 @@ struct SamplingConfig: Sendable, Equatable {
     var topP: Double = 0.8
     var topK: Int = 20
     var minP: Double = 0.0
-    var repetitionPenalty: Double = 1.05
     var maxTokens: Int = 4096
     /// 与服务端默认值保持一致，否则首次同步会互相覆盖
     var enableThinking: Bool = false
@@ -34,7 +33,6 @@ struct SamplingConfig: Sendable, Equatable {
             "top_p": topP,
             "top_k": topK,
             "min_p": minP,
-            "repetition_penalty": repetitionPenalty,
             "max_tokens": maxTokens,
             "enable_thinking": enableThinking,
         ]
@@ -200,7 +198,6 @@ enum ServerAPI {
         c.topP = j["top_p"] as? Double ?? c.topP
         c.topK = j["top_k"] as? Int ?? c.topK
         c.minP = j["min_p"] as? Double ?? c.minP
-        c.repetitionPenalty = j["repetition_penalty"] as? Double ?? c.repetitionPenalty
         c.maxTokens = j["max_tokens"] as? Int ?? c.maxTokens
         c.enableThinking = j["enable_thinking"] as? Bool ?? c.enableThinking
         return c

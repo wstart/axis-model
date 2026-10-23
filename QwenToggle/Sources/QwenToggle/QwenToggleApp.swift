@@ -47,7 +47,7 @@ struct QwenToggleApp: App {
         }
         .defaultSize(width: 760, height: 480)
 
-        Window("采样参数", id: "settings") {
+        Window("设置", id: "settings") {
             SettingsView(s: server)
         }
         .defaultSize(width: 460, height: 560)
