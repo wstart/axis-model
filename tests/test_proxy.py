@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import socket
+import time
 
 import pytest
 
 import backend
 import proxy
-from conftest import make_backend, request
+from conftest import MESSAGES_JSON, MESSAGES_SSE, make_backend, request
 
 # 假 splash 额外应答的 GET：网页聊天页及其引用的资源
 PAGES = {
@@ -70,13 +72,25 @@ RESPONSES_SSE = b"".join([
 ])
 
 
+# splash /status 的片段，字段名照 splash 1.4（engine/Status.cpp）与线上实际返回
+STATUS = {
+    "maximum_context_tokens": 262144, "memory_pressure": "warning", "thermal_state": "fair",
+    "memory_actual": {"allocated_bytes": 2**34, "current_bytes": 2**34, "peak_bytes": 2**34 + 2**31},
+    "active_requests": [{"id": 7, "phase": "prefill", "priority": "normal", "prompt_tokens": 4096,
+                         "prompt_processed": 2048, "generated_tokens": 0, "max_new_tokens": 256,
+                         "age_ms": 1500.5}],
+}
+
+
 @pytest.fixture
 def splash(fake_splash):
-    """conftest 的假 splash 再加上 GET/DELETE 路由与 Responses 应答。
-    各测试里与 proxy 夹具用的是同一个实例。"""
+    """conftest 的假 splash 再加上 GET/DELETE 路由（聊天页、/status、已存的 Responses）、
+    Responses 应答，以及 paced 模式：流式 Messages 先发 message_start，0.3 秒后才出正文，
+    再过 0.2 秒结束，用来量首字与解码耗时。各测试里与 proxy 夹具用的是同一个实例。"""
     fake = fake_splash
     fake.gets = []
     fake.stored = {"resp_abc": RESPONSES_JSON}
+    fake.status = STATUS
     base = fake.srv.RequestHandlerClass
 
     class H(base):
@@ -92,6 +106,8 @@ def splash(fake_splash):
             rid = self.path.removeprefix("/v1/responses/")
             if self.path in PAGES:
                 self._send(200, *PAGES[self.path])
+            elif self.path == "/status":
+                self._send(200, "application/json", json.dumps(fake.status).encode())
             elif rid in fake.stored:
                 self._send(200, "application/json", json.dumps(fake.stored[rid]).encode())
             else:
@@ -105,7 +121,28 @@ def splash(fake_splash):
             else:
                 self._send(404, "application/json", b'{"error": {"message": "not found"}}')
 
+        def _paced(self, body: dict):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            head, rest = MESSAGES_SSE.split(b"\n\n", 1)     # message_start 之后才是正文
+            body_part, tail = rest.rsplit(b"event: message_delta", 1)
+            for part, pause in ((head + b"\n\n", 0.3), (body_part, 0.2),
+                                (b"event: message_delta" + tail, 0)):
+                self.wfile.write(b"%X\r\n%s\r\n" % (len(part), part))
+                self.wfile.flush()
+                time.sleep(pause)
+            self.wfile.write(b"0\r\n\r\n")
+
         def do_POST(self):
+            if fake.mode == "paced" and self.path == "/v1/messages":
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                fake.requests.append((self.path, body))
+                if body.get("stream"):
+                    return self._paced(body)
+                self._send(200, "application/json", json.dumps(MESSAGES_JSON).encode())
+                return
             if self.path != "/v1/responses":
                 return super().do_POST()
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -335,6 +372,17 @@ def test_stored_response_get_and_delete_pass_through(proxy, splash):
     assert code == 404
 
 
+def test_responses_stream_error_is_response_failed(proxy, splash):
+    """Responses 的流里出错要发 response.failed，Codex 认这个事件。"""
+    splash.mode = "die"
+    code, out = request(proxy, "POST", "/v1/responses", {"input": "hi", "stream": True})
+    assert code == 200
+    assert b"event: response.failed" in out and "推理引擎中途断开".encode() in out
+    assert json.loads(request(proxy, "GET", "/stats")[1])["total_requests"] == 0
+
+
+# ---------- 历史轮的思考 ----------
+
 def test_preserve_thinking_on_by_default():
     """Qwen3.6 的模板只给最后一条用户消息之后的助手轮渲染 <think> 段，用户一追问，
     上一段工具循环就换了写法，前缀缓存从循环起点失效。Messages 的顶层字段 splash
@@ -433,10 +481,107 @@ def test_text_only_backend_forwards_placeholders(serve, fake_splash, path):
     assert '"image"' not in sent and '"document"' not in sent and proxy.IMAGE_NOTE in sent
 
 
-def test_responses_stream_error_is_response_failed(proxy, splash):
-    """Responses 的流里出错要发 response.failed，Codex 认这个事件。"""
-    splash.mode = "die"
-    code, out = request(proxy, "POST", "/v1/responses", {"input": "hi", "stream": True})
+# ---------- 统计与上下文 ----------
+
+def test_stats_reads_engine_state(proxy, splash):
+    """内存（GiB）、上下文上限、正在跑的请求、热状态与内存压力都取自 splash 的 /status。"""
+    st = json.loads(request(proxy, "GET", "/stats")[1])
+    assert (st["mlx_active_gb"], st["mlx_peak_gb"]) == (16.0, 18.0)
+    phys = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    assert st["system_total_gb"] == round(phys / 2**30, 1)        # M3 Max 上是 128.0
+    assert st["context_limit"] == 262144
+    assert st["active"] == [{"phase": "prefill", "prompt_tokens": 4096,
+                             "prompt_processed": 2048, "generated": 0, "age_s": 1.5}]
+    assert (st["thermal_state"], st["memory_pressure"]) == ("fair", "warning")
+    for k in ("rpm", "tpm_in", "tpm_out", "tpm_total", "window_requests", "window_seconds",
+              "cache_hit_rate", "total_requests", "total_in", "total_out", "total_cached",
+              "uptime", "model"):
+        assert k in st                                          # 原有键都还在
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_stats_without_engine(serve, ready):
+    """splash 崩溃或待命时新键为空值，接口照常返回。"""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead = s.getsockname()[1]
+    code, out = request(serve(make_backend(dead, ready=ready)), "GET", "/stats")
+    st = json.loads(out)
     assert code == 200
-    assert b"event: response.failed" in out and "推理引擎中途断开".encode() in out
-    assert json.loads(request(proxy, "GET", "/stats")[1])["total_requests"] == 0
+    assert (st["context_limit"], st["active"], st["thermal_state"],
+            st["memory_pressure"]) == (None, [], None, None)
+    assert st["recent"] == {"requests": 0, "ttft_p50": None, "decode_tps": None,
+                            "prefill_tps": None}
+    assert st["cache_hit_rate_total"] == 0.0
+
+
+def test_stream_timing_is_measured(proxy, splash):
+    """首字按首个内容事件到达计时（message_start、保活不算），解码速度只算首字之后。"""
+    splash.mode = "paced"
+    msg = [{"role": "user", "content": "hi"}]
+    request(proxy, "POST", "/v1/messages", {"stream": True, "messages": msg})
+    request(proxy, "POST", "/v1/messages", {"messages": msg})
+    stream, plain = json.loads(request(proxy, "GET", "/contexts")[1])["contexts"][-2:]
+    assert 0.25 <= stream["ttft"] < 1.0
+    assert 5 < stream["decode_tps"] <= 5 / 0.15                 # 5 个 token，约 0.2 秒
+    assert plain["ttft"] is None and plain["decode_tps"] is None
+
+    st = json.loads(request(proxy, "GET", "/stats")[1])
+    assert st["cache_hit_rate_total"] == 90.0                   # 两次都是 100 进、90 命中
+    r = st["recent"]
+    assert r["requests"] == 2 and r["ttft_p50"] == stream["ttft"]
+    assert r["decode_tps"] == stream["decode_tps"]              # 非流式量不到，不参与
+    assert r["prefill_tps"] == round(10 / stream["ttft"], 1)    # 未命中的 10 token / 首字耗时
+
+
+def test_first_content_event_marks_ttft():
+    """splash 在排队、预填时就发 message_start、角色块、response.created 与保活，不算首字。"""
+    cases = [
+        ([{"type": "message_start", "message": {"usage": {}}}, {"type": "ping"}],
+         {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ([{"choices": [{"delta": {"role": "assistant", "content": ""}}]},
+          {"choices": [{"delta": {}}], "prompt_progress": {"total": 9}}],
+         {"choices": [{"delta": {"reasoning_content": "嗯"}}]}),
+        ([{"type": "response.created", "response": {}},
+          {"type": "response.in_progress", "response": {}}],
+         {"type": "response.output_item.added", "item": {"type": "message", "content": []}}),
+    ]
+    for before, first in cases:
+        tap = proxy.Tap()
+        for ev in before:
+            tap.event(ev)
+        assert tap.first == 0.0
+        tap.event(first)
+        assert tap.first > 0
+
+
+def test_preview_skips_reminders_and_names_tool_results():
+    rem = "<system-reminder>\nCLAUDE.md 的内容\n</system-reminder>\n"
+    # Claude Code：提醒与用户的话混在同一条消息里
+    assert proxy.preview({"messages": [{"role": "user", "content": [
+        {"type": "text", "text": rem}, {"type": "text", "text": rem + "修一下登录"}]}]}) == "修一下登录"
+    # 工具循环里的一轮：只有工具结果（外加提醒）
+    msgs = [{"role": "user", "content": "看看目录"},
+            {"role": "assistant", "content": [
+                {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}},
+                {"type": "tool_use", "id": "t2", "name": "Read", "input": {}},
+                {"type": "tool_use", "id": "t3", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "a"},
+                {"type": "tool_result", "tool_use_id": "t2", "content": "b"},
+                {"type": "tool_result", "tool_use_id": "t3", "content": "c"},
+                {"type": "text", "text": rem}]}]
+    assert proxy.preview({"messages": msgs}) == "工具结果: Bash, Read"
+    # dsh（OpenAI）：工具结果是排在末尾的 tool 消息
+    msgs = [{"role": "user", "content": "看看目录"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": "a.txt"}]
+    assert proxy.preview({"messages": msgs}) == "工具结果: ls"
+    # Codex（Responses）
+    inp = [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "跑测试"}]},
+           {"type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}"},
+           {"type": "function_call_output", "call_id": "c1", "output": "ok"}]
+    assert proxy.preview({"input": inp}) == "工具结果: shell"
+    assert proxy.preview({"input": inp[:1]}) == "跑测试"
+    assert proxy.preview({"input": "hi"}) == "hi"

@@ -50,25 +50,41 @@ import proxy
 
 # ---------------- 内存统计 ----------------
 
-def memory_stats() -> dict[str, Any]:
+def memory_stats(st: dict[str, Any] | None) -> dict[str, Any]:
     """splash 的 Metal 分配不计入系统 wired，只能读它 /status 里的计数。
-    键名沿用 mlx_*，菜单栏应用按这些名字解析。
+    键名沿用 mlx_*，菜单栏应用按这些名字解析。单位 GiB（2^30 字节），与
+    「128 GB 内存」的标称、活动监视器的读数一致。
 
     - active：splash 当前持有的 Metal 内存（模型权重 + 草稿 + KV cache）
     - peak  ：历史峰值，用来判断是否接近内存上限
     """
     out: dict[str, Any] = {}
-    st = ENGINE.splash.status() if ENGINE else None
     m = (st or {}).get("memory_actual") or {}
     if m:
-        out["mlx_active_gb"] = round(m.get("current_bytes", 0) / 1e9, 2)
-        out["mlx_peak_gb"] = round(m.get("peak_bytes", 0) / 1e9, 2)
+        out["mlx_active_gb"] = round(m.get("current_bytes", 0) / 2**30, 2)
+        out["mlx_peak_gb"] = round(m.get("peak_bytes", 0) / 2**30, 2)
     try:
         out["system_total_gb"] = round(os.sysconf("SC_PAGE_SIZE")
-                                       * os.sysconf("SC_PHYS_PAGES") / 1e9, 1)
+                                       * os.sysconf("SC_PHYS_PAGES") / 2**30, 1)
     except Exception:
         pass
     return out
+
+
+def engine_stats(st: dict[str, Any] | None) -> dict[str, Any]:
+    """splash 当前在忙什么、能接多长的上下文、机器热不热。splash 不可用时为空值。"""
+    st = st or {}
+    return {
+        "context_limit": st.get("maximum_context_tokens"),
+        "active": [{"phase": r.get("phase"),
+                    "prompt_tokens": r.get("prompt_tokens"),
+                    "prompt_processed": r.get("prompt_processed"),
+                    "generated": r.get("generated_tokens"),
+                    "age_s": round((r.get("age_ms") or 0) / 1000, 1)}
+                   for r in st.get("active_requests") or []],
+        "thermal_state": st.get("thermal_state"),
+        "memory_pressure": st.get("memory_pressure"),
+    }
 
 
 
@@ -197,9 +213,11 @@ class Handler(BaseHTTPRequestHandler):
         elif path in CHAT_PAGE or CHAT_ASSET.fullmatch(path) or RESPONSE_ID.fullmatch(path):
             self._passthrough("GET", path)
         elif path == "/stats":
+            st = ENGINE.splash.status()     # 内存与运行状态取自同一次 /status
             s = ENGINE.stats.snapshot()
             s["model"] = ENGINE.model_id
-            s.update(memory_stats())
+            s.update(memory_stats(st))
+            s.update(engine_stats(st))
             self._json(s)
         elif path == "/hub/search":
             from urllib.parse import parse_qs, urlparse
@@ -461,16 +479,17 @@ class Handler(BaseHTTPRequestHandler):
         if resp.status != 200 or broken or path.endswith("/count_tokens"):
             return
         elapsed = time.time() - t0
-        ENGINE.stats.record(tap.in_tok, tap.out_tok, tap.cached)
+        # 首字耗时只有流式量得到；解码速度按首字之后的时间算，不掺预填与排队
+        stream = bool(body.get("stream"))
+        ttft = round(tap.first - t0, 2) if stream and tap.first else None
+        decode_s = t0 + elapsed - tap.first if ttft is not None and tap.out_tok > 1 else 0.0
+        decode_tps = round(tap.out_tok / decode_s, 1) if decode_s > 0 else None
+        ENGINE.stats.record(tap.in_tok, tap.out_tok, tap.cached, ttft=ttft,
+                            decode_s=decode_s or None)
         # Responses 的对话在 input（可以只是一句话），系统提示在 instructions
         inp = body.get("input")
         messages = body["messages"] if "messages" in body else (
             inp if isinstance(inp, list) else [{"role": "user", "content": inp}])
-        last_user = next((m for m in reversed(messages or [])
-                          if m.get("role") == "user"), {})
-        content = last_user.get("content")
-        if isinstance(content, list):
-            content = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
         ENGINE.stats.record_context({
             "id": uuid.uuid4().hex,
             "time": t0,
@@ -478,21 +497,24 @@ class Handler(BaseHTTPRequestHandler):
             "messages": messages,
             "system": body.get("system", body.get("instructions")),
             "tools": body.get("tools"),
-            "preview": content or "",
+            "preview": proxy.preview(body),
             "raw_output": "".join(tap.text),
             "input_tokens": tap.in_tok,
             "output_tokens": tap.out_tok,
             "cached_tokens": tap.cached,
             "duration": round(elapsed, 2),
             "tps": round(tap.out_tok / elapsed, 1) if elapsed > 0 else 0,
-            "stream": bool(body.get("stream")),
+            "ttft": ttft,
+            "decode_tps": decode_tps,
+            "stream": stream,
             "stop_reason": tap.stop,
             "sampling": {k: body.get(k) for k in ("temperature", "top_p", "top_k")},
             "enable_thinking": body["chat_template_kwargs"]["enable_thinking"],
         })
         print(f"[请求] in={tap.in_tok} (缓存{tap.cached}) out={tap.out_tok} "
               f"{elapsed:.1f}s {tap.out_tok / elapsed if elapsed else 0:.1f}tok/s "
-              f"stop={tap.stop}", flush=True)
+              + (f"首字{ttft:.2f}s 解码{decode_tps}tok/s " if ttft is not None else "")
+              + f"stop={tap.stop}", flush=True)
 
 
 def main():

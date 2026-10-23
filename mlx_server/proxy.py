@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+import time
 from typing import Any
 
 from backend import MODEL_ALIAS, Config
@@ -111,6 +113,9 @@ class Tap:
         self.out_tok = 0
         self.stop = ""
         self.text: list[str] = []
+        # 首个内容事件到达的时刻，流式请求据此算首字耗时。splash 在排队、预填时就会
+        # 先发 message_start、角色块、response.created 与保活，这些都不算
+        self.first = 0.0
         self._buf = b""
 
     def feed(self, chunk: bytes):
@@ -134,6 +139,7 @@ class Tap:
         elif t == "message_start":
             self._usage((ev.get("message") or {}).get("usage"))
         elif t == "content_block_start":
+            self._mark()
             self._block(ev.get("content_block") or {})
         elif t == "content_block_delta":
             d = ev.get("delta") or {}
@@ -144,6 +150,8 @@ class Tap:
         elif "choices" in ev:                           # OpenAI，流式与否
             for c in ev["choices"]:
                 m = c.get("delta") or c.get("message") or {}
+                if m.get("content") or m.get("reasoning_content") or m.get("tool_calls"):
+                    self._mark()
                 self.text.append((m.get("reasoning_content") or "") + (m.get("content") or ""))
                 for tc in m.get("tool_calls") or []:
                     f = tc.get("function") or {}
@@ -156,11 +164,16 @@ class Tap:
             for item in ev.get("output") or []:
                 self._item(item)
         elif t == "response.output_item.added":         # Responses 流式：正文随后由增量补上
+            self._mark()
             self._item(ev.get("item") or {})
         elif t in RESPONSES_DELTAS:
             self.text.append(ev.get("delta") or "")
         elif t in ("response.completed", "response.incomplete", "response.failed"):
             self._response(ev.get("response") or {})
+
+    def _mark(self):
+        if not self.first:
+            self.first = time.time()
 
     def _item(self, item: dict[str, Any]):
         if item.get("type") == "function_call":
@@ -201,5 +214,51 @@ class Tap:
             self.in_tok, self.cached = total, cached
         if u.get("output_tokens"):
             self.out_tok = u["output_tokens"]
+
+
+# ---------------- 上下文摘要 ----------------
+
+# Claude Code 塞进用户消息的提醒（CLAUDE.md、环境信息等），不是用户写的话
+_REMINDER = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+
+
+def preview(body: dict[str, Any]) -> str:
+    """这一轮用户说了什么，给 /contexts 列表看。跳过 <system-reminder>；只有工具结果时
+    写「工具结果: <工具名>」，否则工具循环里每一轮都显示成同一句开头的提问或空白。"""
+    items = body.get("messages", body.get("input"))
+    if isinstance(items, str):                          # Responses 的 input 可以只是一句话
+        items = [{"role": "user", "content": items}]
+    items = [m for m in items if isinstance(m, dict)] if isinstance(items, list) else []
+    names: dict[Any, Any] = {}                          # 工具调用 id → 工具名
+    for m in items:
+        if m.get("type") == "function_call":            # Responses
+            names[m.get("call_id")] = m.get("name")
+        for c in m.get("tool_calls") or []:             # OpenAI
+            names[c.get("id")] = (c.get("function") or {}).get("name")
+        for b in m["content"] if isinstance(m.get("content"), list) else []:
+            if isinstance(b, dict) and b.get("type") == "tool_use":     # Anthropic
+                names[b.get("id")] = b.get("name")
+    # OpenAI 的 tool 消息、Responses 的 function_call_output 各自成条，排在对话末尾
+    tail: list[dict[str, Any]] = []
+    for m in reversed(items):
+        if m.get("role") != "tool" and m.get("type") != "function_call_output":
+            break
+        tail.insert(0, m)
+    if tail:
+        used = [names.get(m.get("tool_call_id") or m.get("call_id")) for m in tail]
+    else:
+        last = next((m for m in reversed(items) if m.get("role") == "user"), {})
+        content = last.get("content")
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        text = " ".join(b.get("text") or "" for b in blocks
+                        if b.get("type") in ("text", "input_text"))
+        text = _REMINDER.sub("", text).strip()
+        if text:
+            return text
+        used = [names.get(b.get("tool_use_id")) for b in blocks if b.get("type") == "tool_result"]
+    used = list(dict.fromkeys(n or "?" for n in used))  # 同一个工具连调几次只写一次
+    return "工具结果: " + ", ".join(used) if used else ""
 
 
