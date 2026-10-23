@@ -195,6 +195,25 @@ def test_resolve_lists_gguf_variants(monkeypatch):
     assert "variants" not in hub.repo_info("mlx-community/x")
 
 
+
+def mixed_files():
+    """根目录是各个 GGUF 版本，子目录里另放一份 safetensors 量化（如 0bserverx 的 RVN 仓库）。"""
+    return unsloth_files() + [{"path": "GSQ-3bit/config.json", "size": 1},
+                              {"path": "GSQ-3bit/model-00001-of-00002.safetensors", "size": 9 * 10**9},
+                              {"path": "GSQ-3bit/model-00002-of-00002.safetensors", "size": 9 * 10**9}]
+
+
+def test_mixed_repo_is_still_gguf(monkeypatch):
+    """子目录里的 safetensors 是另一个独立版本，不能让整个 GGUF 仓库被当成 MLX：
+    那样界面不给选版本，一点下载就是整仓（RVN 那个仓库 1645 GB）。"""
+    monkeypatch.setattr(hfgrab, "repo_info", lambda repo: {"files": mixed_files(), "downloads": 5})
+    info = hub.repo_info("0bserverx/mixed")
+    assert info["format"] == "gguf"
+    assert "UD-Q4_K_XL" in {v["name"] for v in info["variants"]}
+    # 指定那个子目录时，它本身就是一个 safetensors 模型
+    assert hub.repo_info("0bserverx/mixed", subdir="GSQ-3bit")["format"] == "mlx"
+
+
 @pytest.fixture
 def fake_aria(monkeypatch):
     """不真下载：记下交给 aria2c 的文件，清单写空，下载循环当场结束。"""
@@ -256,6 +275,18 @@ def test_whole_gguf_repo_is_never_downloaded(tmp_path, monkeypatch, fake_aria):
         hfgrab.download("unsloth/Qwen3.8-27B-GGUF", tmp_path, threads=1, jobs=1,
                         is_dataset=False, token=None, stall_limit=10, max_restarts=0,
                         variant="Q5_K_M")           # 仓库里没有的版本
+    assert "files" not in fake_aria
+
+
+
+def test_mixed_repo_is_never_downloaded_whole(tmp_path, monkeypatch, fake_aria):
+    monkeypatch.setattr(hfgrab, "repo_info",
+                        lambda repo, is_dataset=False: {"files": mixed_files(), "downloads": 0,
+                                                        "sha": "main", "total": 1})
+    monkeypatch.setattr(hfgrab, "modelscope_files", lambda repo: {})
+    with pytest.raises(SystemExit):
+        hfgrab.download("0bserverx/mixed", tmp_path, threads=1, jobs=1,
+                        is_dataset=False, token=None, stall_limit=10, max_restarts=0)
     assert "files" not in fake_aria
 
 

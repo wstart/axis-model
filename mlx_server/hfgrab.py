@@ -365,8 +365,9 @@ def download(repo: str, dest_root: Path, *, threads: int, jobs: int,
         info["files"] = sel
         info["total"] = sum(f["size"] for f in sel)
         note = f"（仅 {subdir}/）"
-    elif not any(f["path"].endswith(".safetensors") for f in info["files"]) \
-            and (variants := gguf_variants(info["files"])):
+    elif not any(f["path"].endswith(".safetensors") and "/" not in f["path"]
+                 for f in info["files"]) \
+            and (variants := gguf_variants(info["files"])):     # 子目录的 safetensors 不算
         die(f"这是 GGUF 仓库，每个量化版本都是一份完整模型（整仓 {human(info['total'])}），"
             f"用 --variant 选一个：{', '.join(variants)}")
         return 1

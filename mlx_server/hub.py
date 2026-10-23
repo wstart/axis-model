@@ -151,7 +151,9 @@ def repo_info(repo_id: str, subdir: str = "", variant: str = "") -> dict[str, An
         pre = subdir.strip("/") + "/"
         files = [dict(f, path=f["path"][len(pre):]) for f in files if f["path"].startswith(pre)]
     names = [f["path"] for f in files]
-    variants = ({} if any(n.endswith(".safetensors") for n in names)
+    # 只看根目录：子目录里的 safetensors 是另一个独立版本（可用「仓库/子目录」单独下），
+    # 不能因为它把整个 GGUF 仓库当成 MLX——那样界面不给选版本，一点就是整仓下载
+    variants = ({} if any(n.endswith(".safetensors") and "/" not in n for n in names)
                 else hfgrab.gguf_variants(files))
     projector = hfgrab.gguf_mmproj(files) if variants else None
     if variant:
