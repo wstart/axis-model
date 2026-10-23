@@ -130,8 +130,11 @@ if (( ${#FOUND[@]} > 0 )); then
     MODEL_PATH="${FOUND[0]}"
     # 已有服务在跑的话沿用它正在用的模型，重装/迁移不该悄悄换模型
     if [[ -f "$PLIST_PATH" ]]; then
-        PREV="$(grep -A1 -- '--model</string>' "$PLIST_PATH" 2>/dev/null \
-                | grep -oE '<string>[^<]+</string>' | tail -1 | sed 's/<[^>]*>//g' || true)"
+        # 按参数位置取 --model 的下一个参数。不能按行 grep：本脚本写的 plist 把参数名和
+        # 值放在同一行，按「下一行」取会取到 --model-id 的值，悄悄换成列表里第一个模型
+        PREV="$("$PY" -c 'import plistlib, sys
+a = plistlib.load(open(sys.argv[1], "rb"))["ProgramArguments"]
+print(a[a.index("--model") + 1])' "$PLIST_PATH" 2>/dev/null || true)"
         [[ -n "$PREV" && -f "$PREV/config.json" ]] && MODEL_PATH="$PREV"
     fi
     ok "默认使用：$(basename "$MODEL_PATH")（可在菜单栏切换）"
