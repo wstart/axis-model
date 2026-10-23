@@ -214,6 +214,18 @@ if [[ -n "$OLD_PID" ]]; then
     for i in $(seq 1 60); do kill -0 "$OLD_PID" 2>/dev/null || break; sleep 1; done
 fi
 
+# 旧版（mlx-lm）的前缀缓存 slot-*.safetensors 还留在缓存目录里：splash 只管自己那些
+# 32 位十六进制命名的子目录，不会清它们，一攒就是好几 GB。只删这一种文件
+OLD_SLOTS=()
+for f in "$HOME/Library/Caches/AxisModel/prompt-cache"/slot-*.safetensors; do
+    if [[ -f "$f" ]]; then OLD_SLOTS+=("$f"); fi
+done
+if (( ${#OLD_SLOTS[@]} > 0 )); then
+    FREED="$(du -ch "${OLD_SLOTS[@]}" | tail -1 | cut -f1)"
+    rm -f "${OLD_SLOTS[@]}"
+    ok "清理旧版前缀缓存 ${#OLD_SLOTS[@]} 个文件，释放 ${FREED}"
+fi
+
 cat > "$PLIST_PATH" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
