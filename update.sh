@@ -41,6 +41,8 @@ die()  {
     osascript -e "display notification \"$1\" with title \"Axis Model 更新失败\"" 2>/dev/null || true
     exit 1
 }
+# 取 JSON 里的一个字段，取不到为空。plutil 是系统自带的，不依赖 Python
+jget() { printf '%s' "$1" | plutil -extract "$2" raw -o - - 2>/dev/null || true; }
 
 cd "$REPO_DIR"
 [[ -d .git ]] || die "$REPO_DIR 不是 git 仓库，无法更新"
@@ -80,18 +82,31 @@ say "重启"
 pkill -f "^$APP_DEST/$APP_NAME.app/Contents/MacOS/" 2>/dev/null || true
 
 if [[ -f "$PLIST_PATH" ]]; then
+    OLD_PID="$(launchctl list 2>/dev/null | awk -v l="$PLIST_LABEL" '$3 == l && $1 ~ /^[0-9]+$/ {print $1}' || true)"
     # kickstart -k 发 SIGTERM，服务会先把前缀缓存存盘再退出，起来后直接接上
     launchctl kickstart -k "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null \
         || launchctl load "$PLIST_PATH" 2>/dev/null || true
     dim "服务重启中（缓存先存盘）…"
-    for i in $(seq 1 90); do
-        if curl -s --max-time 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
-            ok "服务已就绪"
-            break
-        fi
+    # launchctl 不保证等旧进程退出：旧进程存盘那几秒里 /health 还会应答，别当成新服务
+    if [[ -n "$OLD_PID" ]]; then
+        for i in $(seq 1 60); do kill -0 "$OLD_PID" 2>/dev/null || break; sleep 1; done
+    fi
+    # 以 /health 的 status 为准：ok=模型已加载，standby=待命（error 说明原因）。服务先监听
+    # 端口再在后台加载模型，期间回 loading，接着等；首次加载可能要几分钟，最多等 10 分钟
+    DEADLINE=$(( SECONDS + 600 ))
+    STATUS=""
+    while (( SECONDS < DEADLINE )); do
+        HEALTH="$(curl -s --max-time 2 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)"
+        STATUS="$(jget "$HEALTH" status)"
+        [[ "$STATUS" == ok || "$STATUS" == standby ]] && break
         sleep 2
-        (( i == 90 )) && warn "服务启动超时，看日志：tail -f $LOG_DIR/server.log"
     done
+    case "$STATUS" in
+        ok)      ok "服务已就绪" ;;
+        standby) ERR="$(jget "$HEALTH" error)"
+                 warn "服务已起，处于待命：${ERR:-还没有模型，在菜单栏「模型库」下载一个}" ;;
+        *)       warn "服务 10 分钟内没有就绪${STATUS:+（状态 ${STATUS}）}，看日志：tail -f $LOG_DIR/server.log" ;;
+    esac
 else
     warn "未配置 LaunchAgent，服务没有重启；如需请运行 ./install.sh"
 fi

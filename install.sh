@@ -17,6 +17,8 @@ ok()   { printf "  ${GREEN}✓${NC} %s\n" "$1"; }
 warn() { printf "  ${YELLOW}!${NC} %s\n" "$1"; }
 die()  { printf "  ${RED}✗ %s${NC}\n" "$1"; exit 1; }
 dim()  { printf "  ${DIM}%s${NC}\n" "$1"; }
+# 取 JSON 里的一个字段（嵌套写 a.b），取不到为空。plutil 是系统自带的，不依赖 Python
+jget() { printf '%s' "$1" | plutil -extract "$2" raw -o - - 2>/dev/null || true; }
 
 # ---------- 1. 环境检查 ----------
 say "检查运行环境"
@@ -204,7 +206,13 @@ mkdir -p "$HOME/Library/LaunchAgents" \
          "$HOME/Library/Logs/AxisModel/contexts" \
          "$HOME/Library/Caches/AxisModel/prompt-cache"
 
+OLD_PID="$(launchctl list 2>/dev/null | awk -v l="$PLIST_LABEL" '$3 == l && $1 ~ /^[0-9]+$/ {print $1}' || true)"
 launchctl unload "$PLIST_PATH" 2>/dev/null || true
+# launchctl 不保证等旧进程退出。它要先把前缀缓存写盘（几秒到几十秒），这期间还占着
+# 端口、/health 还会应答，下面的就绪检查会把它当成新服务
+if [[ -n "$OLD_PID" ]]; then
+    for i in $(seq 1 60); do kill -0 "$OLD_PID" 2>/dev/null || break; sleep 1; done
+fi
 
 cat > "$PLIST_PATH" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -255,22 +263,30 @@ launchctl load "$PLIST_PATH"
 if [[ "$MODEL_PATH" == *PLACEHOLDER* ]]; then
     dim "以待命模式启动（还没有模型）…"
 else
-    dim "加载模型中…"
+    dim "加载模型中…（27B 首次加载约 90 秒，之后约 15 秒）"
 fi
-for i in $(seq 1 60); do
-    HEALTH=$(curl -s --max-time 3 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)
-    if [[ -n "$HEALTH" ]]; then
-        if [[ "$HEALTH" == *standby* ]]; then
-            ok "服务已就绪（待命中）→ http://127.0.0.1:$PORT"
-            warn "还没有模型，在菜单栏「模型库」下载一个即可开始用"
-        else
-            ok "推理服务就绪 → http://127.0.0.1:$PORT"
-        fi
-        break
-    fi
+# 以 /health 的 status 为准：ok=模型已加载，standby=待命（error 说明原因）。服务先监听
+# 端口再在后台加载模型，期间回 loading，接着等；首次加载可能要几分钟，最多等 10 分钟
+DEADLINE=$(( SECONDS + 600 ))
+STATUS=""
+while (( SECONDS < DEADLINE )); do
+    HEALTH="$(curl -s --max-time 3 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)"
+    STATUS="$(jget "$HEALTH" status)"
+    [[ "$STATUS" == ok || "$STATUS" == standby ]] && break
     sleep 2
-    (( i == 60 )) && warn "启动超时，看日志：tail -f ~/Library/Logs/AxisModel/server.log"
 done
+case "$STATUS" in
+    ok)
+        LOADED="$(jget "$HEALTH" model_path)"; LOADED="${LOADED##*/}"
+        ok "推理服务就绪${LOADED:+（${LOADED}）} → http://127.0.0.1:$PORT" ;;
+    standby)
+        # 待命不一定是没模型：模型不受支持、splash 没装好、在等草稿下载都会待命
+        ERR="$(jget "$HEALTH" error)"
+        ok "服务已就绪（待命中）→ http://127.0.0.1:$PORT"
+        warn "${ERR:-还没有模型，在菜单栏「模型库」下载一个即可开始用}" ;;
+    *)
+        warn "10 分钟内没有就绪${STATUS:+（状态 ${STATUS}）}，看日志：tail -f ~/Library/Logs/AxisModel/server.log" ;;
+esac
 
 open "$APP_DEST/$APP_NAME.app" 2>/dev/null && ok "菜单栏应用已启动"
 
