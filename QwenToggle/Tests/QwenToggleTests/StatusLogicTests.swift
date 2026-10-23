@@ -2,7 +2,7 @@ import XCTest
 @testable import QwenToggle
 
 /// 只测纯函数：接口解析（含旧服务缺字段时的降级）、阶段推导、面板文案。
-/// 不碰 MLXServerController / LMSController 实例——它们一创建就会轮询线上服务、调用 lms。
+/// 不碰 MLXServerController / SystemMonitor 实例——它们一创建就会轮询线上服务、跑 lsof。
 @MainActor
 final class StatusLogicTests: XCTestCase {
 
@@ -50,7 +50,7 @@ final class StatusLogicTests: XCTestCase {
     }
 
     func testHealthNotOurServer() {
-        // 连不上，或 1234 端口被别的程序（如 LM Studio）占着、回的 JSON 没有 status
+        // 连不上，或 1234 端口被别的程序占着、回的 JSON 没有 status
         XCTAssertEqual(ServerAPI.parseHealth(nil).status, .down)
         XCTAssertEqual(ServerAPI.parseHealth(json(#"{"error": "Unexpected endpoint"}"#)).status, .down)
     }
@@ -308,12 +308,12 @@ final class StatusLogicTests: XCTestCase {
 
     func testClaudeCodeRecognized() {
         // 原生安装的 Claude Code：lsof 报的进程名是版本号，命令行以 claude 开头
-        XCTAssertEqual(LMSController.prettify(name: "2.1.234", command: "claude --dangerously-skip-permissions"),
+        XCTAssertEqual(SystemMonitor.prettify(name: "2.1.234", command: "claude --dangerously-skip-permissions"),
                        "Claude Code")
-        XCTAssertEqual(LMSController.prettify(name: "2.1.233", command: ""), "Claude Code")
-        XCTAssertEqual(LMSController.prettify(name: "claude", command: "claude --session-id 1234abcd-ef"),
+        XCTAssertEqual(SystemMonitor.prettify(name: "2.1.233", command: ""), "Claude Code")
+        XCTAssertEqual(SystemMonitor.prettify(name: "claude", command: "claude --session-id 1234abcd-ef"),
                        "Claude Code · 1234abcd")
-        XCTAssertEqual(LMSController.prettify(name: "python3.12", command: "/usr/bin/python3 dsh.py"),
+        XCTAssertEqual(SystemMonitor.prettify(name: "python3.12", command: "/usr/bin/python3 dsh.py"),
                        "Python 脚本")
     }
 }

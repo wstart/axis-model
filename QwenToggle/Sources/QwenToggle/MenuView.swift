@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 
 struct MenuView: View {
-    @ObservedObject var c: LMSController
+    @ObservedObject var c: SystemMonitor
     @ObservedObject var s: MLXServerController
     @ObservedObject var u: Updater
     @Environment(\.openWindow) private var openWindow
@@ -23,8 +23,6 @@ struct MenuView: View {
             clientsSection
             Divider().padding(.vertical, 10)
             memoryRow
-            Divider().padding(.vertical, 10)
-            lmStudioSection
             Divider().padding(.vertical, 10)
             footer
         }
@@ -81,156 +79,7 @@ struct MenuView: View {
             Text("本地模型")
                 .font(.system(size: 13, weight: .semibold))
             Spacer()
-            if c.busy {
-                ProgressView().controlSize(.small)
-            }
         }
-    }
-
-    // MARK: LM Studio（备选后端，默认折叠）
-
-    @State private var showLMStudio = false
-
-    private var lmStudioSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) { showLMStudio.toggle() }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: showLMStudio ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 8))
-                    Text("LM Studio（备选）")
-                        .font(.system(size: 11))
-                    if c.serverOn || c.modelLoaded {
-                        Circle().fill(Color.orange).frame(width: 5, height: 5)
-                    }
-                    Spacer()
-                }
-                .foregroundStyle(.secondary)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if showLMStudio {
-                serverRow
-                modelCard
-                if let e = c.lastError { errorRow(e) }
-                if s.running && (c.serverOn || c.modelLoaded) {
-                    Text("两个后端都占着 1234 端口，同时开会冲突")
-                        .font(.system(size: 9))
-                        .foregroundStyle(.orange)
-                }
-            }
-        }
-    }
-
-    private var serverRow: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(c.serverOn ? Color.green : Color.secondary.opacity(0.4))
-                .frame(width: 7, height: 7)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("LM Studio 服务")
-                    .font(.system(size: 11, weight: .medium))
-                Text(c.serverOn ? "运行中 · 端口 1234" : "已停止")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button(c.serverOn ? "停止" : "启动") { c.toggleServer() }
-                .controlSize(.small)
-                .disabled(c.busy)
-        }
-    }
-
-    // MARK: 模型卡片
-
-    private var modelCard: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            if c.loaded.isEmpty {
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(Color.secondary.opacity(0.4))
-                        .frame(width: 7, height: 7)
-                    Text("未加载模型")
-                        .font(.system(size: 12, weight: .medium))
-                    Spacer()
-                }
-            }
-            ForEach(c.loaded) { m in
-                HStack(spacing: 8) {
-                    Circle()
-                        .fill(statusColor(m.status))
-                        .frame(width: 7, height: 7)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(m.name)
-                            .font(.system(size: 12, weight: .medium))
-                            .lineLimit(1)
-                        Text(subtitle(m))
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button { c.unload(m) } label: {
-                        Image(systemName: "eject.fill").font(.system(size: 9))
-                    }
-                    .controlSize(.small)
-                    .disabled(c.busy)
-                    .help("卸载")
-                }
-            }
-
-            // 列表就是 LM Studio 里已有的模型（lms ls），这里不另行指定
-            Menu {
-                ForEach(c.available) { m in
-                    let on = c.loaded.contains { $0.key == m.key }
-                    Button { c.load(m) } label: {
-                        HStack {
-                            if on { Image(systemName: "checkmark") }
-                            Text("\(m.name)  ·  \(m.sizeText)")
-                        }
-                    }
-                    .disabled(on)
-                }
-                if c.available.isEmpty {
-                    Text("LM Studio 里还没有模型")
-                }
-                Divider()
-                Button("刷新列表") { c.refreshAvailable() }
-            } label: {
-                Label(c.busy ? c.busyLabel : "加载模型", systemImage: "play.fill")
-                    .font(.system(size: 12, weight: .medium))
-            }
-            .menuStyle(.button)
-            .disabled(c.busy || !c.serverOn)
-
-            if !c.serverOn {
-                Text("需要先启动 LM Studio 服务")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.orange)
-            }
-        }
-    }
-
-    private func statusColor(_ status: String) -> Color {
-        switch status {
-        case "GENERATING", "PROCESSINGPROMPT": return .blue
-        default: return .green
-        }
-    }
-
-    private func subtitle(_ m: LMSModel) -> String {
-        var parts = [m.sizeText]
-        switch m.status {
-        case "GENERATING": parts.append("生成中")
-        case "PROCESSINGPROMPT": parts.append("处理提示中")
-        default: parts.append("就绪")
-        }
-        if m.context > 0 {
-            parts.append("\(m.context / 1024)K 上下文")
-        }
-        return parts.joined(separator: " · ")
     }
 
     // MARK: 错误
@@ -271,7 +120,7 @@ struct MenuView: View {
                 ForEach(c.clients) { cl in
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(busyClient(cl) ? Color.blue : Color.green.opacity(0.7))
+                            .fill(Color.green.opacity(0.7))
                             .frame(width: 5, height: 5)
                         Text(cl.display)
                             .font(.system(size: 11))
@@ -289,12 +138,6 @@ struct MenuView: View {
                 }
             }
         }
-    }
-
-    /// 模型正在忙且只有这一个客户端时，认为就是它在占用
-    private func busyClient(_ cl: ClientInfo) -> Bool {
-        (c.modelStatus == "GENERATING" || c.modelStatus == "PROCESSINGPROMPT")
-            && c.clients.count == 1
     }
 
     // MARK: 内存
