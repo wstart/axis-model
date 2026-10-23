@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import threading
@@ -146,6 +147,8 @@ class Splash:
         if self.cache_dir:
             # 前缀缓存落盘，重启后直接接上
             cmd += ["--persistent-cache", "--cache-dir", str(self.cache_dir)]
+        # 额外参数：基准用 --verify-rows all 让输出可复现，测试实例用 --max-memory 让出内存
+        cmd += shlex.split(os.environ.get("AXIS_SPLASH_ARGS", ""))
         t0 = time.time()
         self._tail.clear()
         self.proc = subprocess.Popen(cmd, env=_env(), stdin=subprocess.DEVNULL,

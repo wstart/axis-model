@@ -314,3 +314,24 @@ def test_switch_to_model_without_draft_keeps_current_one(tmp_path, monkeypatch):
             break
         time.sleep(0.05)
     assert b.model_id == "Qwen3.8-27B-4bit" and stops == [1]
+
+
+def test_extra_splash_args_from_env(monkeypatch, tmp_path):
+    """基准要传 --verify-rows all 让输出可复现，测试实例要传 --max-memory 免得挤占线上服务。"""
+    seen = {}
+
+    class _Proc:
+        stdout = iter(())
+
+        def poll(self):
+            return None
+
+    def fake_popen(cmd, **kw):
+        seen["cmd"] = cmd
+        return _Proc()
+
+    monkeypatch.setenv("AXIS_SPLASH_ARGS", "--verify-rows all --max-memory 30G")
+    monkeypatch.setattr(backend.splash_backend.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(backend.splash_backend.Splash, "_get", lambda self, path: {"status": "ready"})
+    backend.splash_backend.Splash(1, None, "axis_model").start(tmp_path, "m")
+    assert seen["cmd"][-4:] == ["--verify-rows", "all", "--max-memory", "30G"]
