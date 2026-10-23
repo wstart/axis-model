@@ -1,0 +1,182 @@
+{
+ "a1": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-a/src/config.py"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "t1": [
+  [
+   "text",
+   "{\n  \"isNewTopic\": true,\n  \"title\": \"Config File Analysis\"\n}"
+  ],
+  [
+   "stop",
+   "end_turn"
+  ]
+ ],
+ "a2": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "wc -l /work/project-a/src/config.py"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "a3": [
+  [
+   "tool_use",
+   "Bash",
+   {
+    "command": "wc -l /work/project-a/src/config.py; echo ---; head -5 /work/project-a/src/config.py"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "a4": [
+  [
+   "text",
+   "The file `/work/project-a/src/config.py` is a copy of Python's standard library `configparser` module — a configuration file parser that handles sections with `[section]` headers and `name: value` entries, providing a `ConfigParser` class with methods for reading files/strings/dictionaries and retrieving values with interpolation.\n\nNotably, the file's contents don't match its name"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ],
+ "a5": [
+  [
+   "text",
+   "To debug a slow startup, I'd inspect these files:\n\n**Entry points / startup scripts**\n- `main.py` / `__main__.py` — where the app boots\n- `setup.py` / `pyproject.toml` — install-time hooks, console_scripts\n- `sitecustomize.py"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ],
+ "b1": [
+  [
+   "tool_use",
+   "Read",
+   {
+    "file_path": "/work/project-b/README.md"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "t2": [
+  [
+   "text",
+   "{\n  \"isNewTopic\": true,\n  \"title\": \"Project B Summary\"\n}"
+  ],
+  [
+   "stop",
+   "end_turn"
+  ]
+ ],
+ "b2": [
+  [
+   "text",
+   "The file `/work/project-b/README.md` doesn't actually contain a README — it contains the source code of Python's `csv` module (the standard library `csv.py`).\n\n**Summary of the content:**\n\nThis is the source of Python's `csv` module, which provides tools for reading and writing CSV (comma-separated values) files. Key components:\n\n- **`D"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ],
+ "a6": [
+  [
+   "tool_use",
+   "Grep",
+   {
+    "pattern": "def parse_args",
+    "path": "/work/project-a"
+   }
+  ],
+  [
+   "stop",
+   "tool_use"
+  ]
+ ],
+ "d1": [
+  [
+   "text",
+   ""
+  ],
+  [
+   "calls",
+   [
+    [
+     "Grep",
+     {
+      "pattern": "cache",
+      "path": "email/message.py"
+     }
+    ]
+   ]
+  ],
+  [
+   "stop",
+   "tool_calls"
+  ]
+ ],
+ "d2": [
+  [
+   "text",
+   ""
+  ],
+  [
+   "calls",
+   [
+    [
+     "Grep",
+     {
+      "pattern": "cache",
+      "path": "email"
+     }
+    ]
+   ]
+  ],
+  [
+   "stop",
+   "tool_calls"
+  ]
+ ],
+ "a7": [
+  [
+   "text",
+   "The **Read** and **Grep** tools serve different purposes:\n\n**Read**\n- Opens a file and returns its contents (optionally with an offset and limit to read a specific portion).\n- Use it when you want"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ],
+ "a8": [
+  [
+   "text",
+   "The entry point — `main.py` (or `__main__.py`) — because that's where startup begins. I'd read it to see what gets imported and initialized at module load, since slow startup is usually caused by heavy imports"
+  ],
+  [
+   "stop",
+   "max_tokens"
+  ]
+ ]
+}
