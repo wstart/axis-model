@@ -368,12 +368,18 @@ class Splash:
 
         while time.time() - t0 < timeout:
             if not self.alive:
-                raise SplashError("splash 启动失败：" + " | ".join(self._tail))
+                raise SplashError("splash 启动失败：" + self._why())
             if self._get("/ready") is not None:
                 return time.time() - t0
             time.sleep(0.5)
         self.stop()
-        raise SplashError(f"splash 启动超时（{timeout:.0f}s）：" + " | ".join(self._tail))
+        raise SplashError(f"splash 启动超时（{timeout:.0f}s）：" + self._why())
+
+    def _why(self) -> str:
+        """起不来的原因。这段话会显示在菜单栏里：日志末尾多是 transformers 的
+        无关告警，有 error 行就只给 error 行。"""
+        errors = [line for line in self._tail if "error" in line.lower()]
+        return " | ".join(errors or self._tail)
 
     def _pump(self, proc: subprocess.Popen):
         """splash 的日志并进本服务的日志（launchd 写到 server.log）。"""

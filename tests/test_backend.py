@@ -412,6 +412,205 @@ def test_models_available_is_cached_by_dir_mtime(fake_engine):
     assert len(fake_engine.family_calls) == 2
 
 
+# ---------- 切换：失败回滚 ----------
+
+def test_failed_switch_restores_previous_model(fake_engine, serve):
+    """新模型的 splash 起不来时，原模型已经被停掉了：要用它的准备目录把它恢复回来，
+    而不是让服务进入待命。"""
+    a = make_model(fake_engine.root, "Qwen3.6-35B-A3B-8bit")
+    b = make_model(fake_engine.root, "Qwen3.8-27B-oQ4")
+    eng = backend.Backend("", "", None, port=1)
+    assert "已加载" in eng.load(str(a))
+    gen = eng.generation
+    fake_engine.fail.add("Qwen3.8-27B-oQ4")
+
+    port = serve(eng)
+    code, out = request(port, "POST", "/model/switch", {"path": str(b), "model_id": "Qwen3.8-27B-oQ4"})
+    r = json.loads(out)
+    assert code == 200 and r["ok"] is False and r["pending"] is False
+    assert r["model"] == "Qwen3.6-35B-A3B-8bit" and "已恢复原模型" in r["message"]
+    assert "起不来" in r["message"]
+    assert eng.ready and eng.model_path == str(a) and eng.generation == gen + 1
+    assert fake_engine.starts == ["Qwen3.6-35B-A3B-8bit", "Qwen3.6-35B-A3B-8bit"]
+    _, h = request(port, "GET", "/health")
+    h = json.loads(h)
+    assert h["status"] == "ok" and h["model"] == "Qwen3.6-35B-A3B-8bit" and "起不来" in h["error"]
+
+    fake_engine.fail.clear()
+    code, out = request(port, "POST", "/model/switch", {"id": "Qwen3.8-27B-oQ4"})
+    r = json.loads(out)
+    assert r["ok"] is True and r["model"] == "Qwen3.8-27B-oQ4"
+    _, h = request(port, "GET", "/health")
+    assert json.loads(h)["error"] == ""
+
+
+def test_unsupported_model_is_refused_without_stopping_current(fake_engine):
+    a = make_model(fake_engine.root, "Qwen3.6-35B-A3B-8bit")
+    mtp = make_model(fake_engine.root, "Qwen3.8-27B-MTP-8bit", {"model_type": "qwen3_5_mtp"})
+    eng = backend.Backend("", "", None, port=1)
+    eng.load(str(a))
+    stops = fake_engine.stops
+    msg = eng.load(str(mtp))
+    assert "失败" in msg and "MTP" in msg
+    assert fake_engine.stops == stops and eng.ready and eng.model_path == str(a)
+
+
+# ---------- 等草稿时重复点同一个模型 ----------
+
+class FakeDownloader:
+    def __init__(self):
+        self.started: list[str] = []
+        self.state = {"status": "idle"}
+
+    def start(self, repo, total_gb=0.0, subdir="", variant=""):
+        if self.state.get("status") == "running":
+            return {"ok": False, "error": f"已有下载在进行：{self.state['repo']}"}
+        self.started.append(repo)
+        self.state = {"status": "running", "repo": repo}
+        return {"ok": True}
+
+    def status(self):
+        return dict(self.state)
+
+
+def test_repeated_click_while_draft_downloads_keeps_auto_switch(fake_engine, monkeypatch, tmp_path):
+    """草稿下载期间再点一次同一个模型：原先会清掉 pending、再发起下载又因同一仓库在下载
+    而被拒，下完就不自动切换了。"""
+    dl = FakeDownloader()
+    monkeypatch.setattr(backend, "DOWNLOADER", dl)
+    monkeypatch.setattr(backend, "start_download", lambda repo, subdir="", variant="": dl.start(repo))
+    monkeypatch.setattr(backend, "time", SimpleNamespace(time=time.time, sleep=lambda s: None))
+    monkeypatch.setattr(backend, "MODEL_ROOTS", [str(fake_engine.root)])   # 草稿不在
+    a = make_model(fake_engine.root, "Qwen3.6-35B-A3B-8bit")
+    make_model(fake_engine.root, "Qwen3.6-35B-A3B-DFlash2")
+    b = make_model(fake_engine.root, "Qwen3.8-27B-oQ4")
+    eng = backend.Backend("", "", None, port=1)
+    eng.load(str(a))
+
+    first = eng.load(str(b))
+    second = eng.load(str(b))
+    assert "已开始下载" in first and "正在下载" in second and "当前模型继续可用" in second
+    assert dl.started == ["incoai/Qwen3.8-27B-DFlash2"]
+    assert eng.pending == {"model": "Qwen3.8-27B-oQ4", "path": str(b),
+                           "draft_repo": "incoai/Qwen3.8-27B-DFlash2"}
+    assert eng.model_path == str(a)
+
+    make_model(fake_engine.root, "Qwen3.8-27B-DFlash2")
+    dl.state["status"] = "done"
+    for _ in range(100):
+        if eng.model_path == str(b):
+            break
+        time.sleep(0.05)
+    assert eng.model_path == str(b) and eng.pending is None
+    assert fake_engine.starts.count("Qwen3.8-27B-oQ4") == 1
+
+
+def test_choosing_another_model_cancels_pending_switch(fake_engine, monkeypatch):
+    dl = FakeDownloader()
+    monkeypatch.setattr(backend, "DOWNLOADER", dl)
+    monkeypatch.setattr(backend, "start_download", lambda repo, subdir="", variant="": dl.start(repo))
+    monkeypatch.setattr(backend, "time", SimpleNamespace(time=time.time, sleep=lambda s: time.sleep(0.01)))
+    monkeypatch.setattr(backend, "MODEL_ROOTS", [str(fake_engine.root)])
+    make_model(fake_engine.root, "Qwen3.6-35B-A3B-DFlash2")
+    a = make_model(fake_engine.root, "Qwen3.6-35B-A3B-8bit")
+    b = make_model(fake_engine.root, "Qwen3.8-27B-oQ4")
+    eng = backend.Backend("", "", None, port=1)
+    eng.load(str(b))
+    assert eng.pending
+    assert "已加载" in eng.load(str(a))
+    assert eng.pending is None
+    # 草稿下完后也不再切过去
+    make_model(fake_engine.root, "Qwen3.8-27B-DFlash2")
+    waiter = eng._waiter
+    dl.state["status"] = "done"
+    waiter.join(5)
+    assert not waiter.is_alive() and eng.model_path == str(a)
+
+
+# ---------- 记住模型、显示真实模型名 ----------
+
+def test_model_id_defaults_to_dir_name(fake_engine):
+    d = make_model(fake_engine.root, "Qwen3.6-35B-A3B-8bit")
+    eng = backend.Backend("", "", None, port=1)
+    eng.load(str(d), "local")
+    assert eng.model_id == "Qwen3.6-35B-A3B-8bit"
+    eng.load(str(d), "custom")
+    assert eng.model_id == "custom"
+
+
+def test_switched_model_survives_restart(fake_engine, tmp_path):
+    """用户在应用里换过模型，服务重启后应接着用换上的那个，而不是退回 plist 里写的。"""
+    a = make_model(fake_engine.root, "Qwen3.6-35B-A3B-8bit")
+    b = make_model(fake_engine.root, "Qwen3.8-27B-oQ4")
+    c = make_model(fake_engine.root, "Qwen3.8-27B-GGUF")
+    state = tmp_path / "state" / "state-1234.json"
+    eng = backend.Backend("", "", None, port=1)
+    eng.startup(str(a), "local", state)
+    eng.load(str(b))
+    assert json.loads(state.read_text()) == {"model_arg": str(a), "path": str(b)}
+
+    # 重启，--model 没变：接着用换上的那个（--model-id 是给 a 起的名字，不套到 b 上）
+    eng = backend.Backend("", "", None, port=1)
+    eng.startup(str(a), "my-name", state)
+    assert eng.model_path == str(b) and eng.model_id == "Qwen3.8-27B-oQ4"
+
+    # install.sh 改了 plist 里的 --model：以 plist 为准
+    eng = backend.Backend("", "", None, port=1)
+    eng.startup(str(c), "local", state)
+    assert eng.model_path == str(c)
+    assert json.loads(state.read_text()) == {"model_arg": str(c), "path": str(c)}
+
+
+def test_backend_built_outside_main_does_not_touch_state(fake_engine, monkeypatch, tmp_path):
+    """测试、基准里直接构造的后端不写状态文件，免得覆盖线上服务记下的模型。"""
+    monkeypatch.setattr(backend, "STATE_DIR", tmp_path / "state")
+    eng = backend.Backend("", "", None, port=1)
+    eng.load(str(make_model(fake_engine.root, "Qwen3.6-35B-A3B-8bit")))
+    assert not (tmp_path / "state").exists()
+
+
+# ---------- /health 与失败原因 ----------
+
+def test_start_failure_reason_is_the_error_line():
+    """splash 起不来时日志末尾多是 transformers 的告警，原因只给 error 行（会显示在菜单栏）。
+    日志取自真实的一次失败：切到 MTP 头。"""
+    s = splash_backend.Splash(1, None, "axis_model")
+    s._tail.extend(["[transformers] PyTorch was not found. Models won't be available",
+                    "00:54:05 Chat template · patched to render later system messages",
+                    "error: runtime bootstrap failed [resource_assembly/model_loading]: "
+                    "missing source tensor: language_model.model.layers.0.input_layernorm.weight",
+                    "00:54:05 Error · native protocol reached EOF"])
+    assert s._why() == ("error: runtime bootstrap failed [resource_assembly/model_loading]: "
+                        "missing source tensor: language_model.model.layers.0.input_layernorm."
+                        "weight | 00:54:05 Error · native protocol reached EOF")
+    s._tail.clear()
+    s._tail.extend(["Loading · local/x", "Stopping"])
+    assert s._why() == "Loading · local/x | Stopping"
+
+
+def test_health_while_loading(fake_engine, serve):
+    eng = backend.Backend("", "", None, port=1)
+    eng.loading = {"model": "Qwen3.8-27B-GGUF-UD-Q4_K_XL", "reason": "startup", "since": 1}
+    port = serve(eng)
+    h = json.loads(request(port, "GET", "/health")[1])
+    assert h == {"status": "loading", "model": "Qwen3.8-27B-GGUF-UD-Q4_K_XL", "model_path": "",
+                 "format": "", "vision": False, "error": "",
+                 "loading": {"model": "Qwen3.8-27B-GGUF-UD-Q4_K_XL", "reason": "startup", "since": 1},
+                 "pending": None}
+
+
+def test_health_reports_gguf_model(fake_engine, serve, tmp_path):
+    g = make_gguf_model(fake_engine.root, "Qwen3.8-27B-GGUF-UD-Q4_K_XL",
+                        files=("Qwen3.8-27B-UD-Q4_K_XL.gguf", "mmproj-BF16.gguf"))
+    eng = backend.Backend("", "", None, port=1)
+    port = serve(eng)
+    eng.startup(str(g), "local", tmp_path / "state.json")
+    h = json.loads(request(port, "GET", "/health")[1])
+    assert (h["status"], h["model"], h["format"], h["vision"]) == (
+        "ok", "Qwen3.8-27B-GGUF-UD-Q4_K_XL", "gguf", True)
+    assert (eng.format, eng.family, eng.vision, eng.generation) == ("gguf", "Qwen3.8-27B", True, 1)
+
+
 # ---------- 其他 ----------
 
 def test_config_has_no_repetition_settings():
