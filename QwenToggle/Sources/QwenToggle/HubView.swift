@@ -10,7 +10,7 @@ struct HubView: View {
     @State private var input = ""
     @State private var message: String?
     @State private var isError = false
-    @State private var localMessage: String?
+    @State private var localResult: Receipt?
 
     private let presets: [(String, String, String)] = [
         ("Qwen3.6-35B-A3B-8bit", "mlx-community/Qwen3.6-35B-A3B-8bit", "37 GB · MoE 激活3B · 推荐"),
@@ -117,11 +117,11 @@ struct HubView: View {
                 if s.switching { ProgressView().controlSize(.small) }
                 Spacer()
             }
-            if let m = localMessage {
-                Text(m)
+            if let r = localResult {
+                // 颜色看服务端给的 ok / pending，不在文案里找「失败」
+                Text(r.text)
                     .font(.system(size: 11))
-                    .foregroundStyle(m.contains("失败") || m.contains("缺少") || m.contains("不")
-                                     ? .orange : .green)
+                    .foregroundStyle(r.kind == .failed ? Color.orange : r.kind == .pending ? .blue : .green)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -136,8 +136,8 @@ struct HubView: View {
         panel.allowsMultipleSelection = false
         panel.directoryURL = URL(fileURLWithPath: NSHomeDirectory() + "/Desktop")
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        localMessage = "检查中…"
-        s.loadFromPath(url.path) { msg in localMessage = msg }
+        localResult = Receipt(kind: .pending, text: "检查中…")
+        s.loadFromPath(url.path) { r in localResult = r }
     }
 
     // MARK: 说明

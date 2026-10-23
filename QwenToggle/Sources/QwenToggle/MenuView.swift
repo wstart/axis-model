@@ -15,6 +15,7 @@ struct MenuView: View {
             }
             Divider().padding(.vertical, 10)
             ServerPanel(s: s)
+            if let e = s.lastError { errorRow(e) }
             Divider().padding(.vertical, 10)
             // 系统级功能入口，做成图标格子，比一行小字醒目得多
             ActionGrid(s: s)
@@ -113,6 +114,7 @@ struct MenuView: View {
             if showLMStudio {
                 serverRow
                 modelCard
+                if let e = c.lastError { errorRow(e) }
                 if s.running && (c.serverOn || c.modelLoaded) {
                     Text("两个后端都占着 1234 端口，同时开会冲突")
                         .font(.system(size: 9))

@@ -5,7 +5,6 @@ import AppKit
 struct ServerPanel: View {
     @ObservedObject var s: MLXServerController
     @Environment(\.openWindow) private var openWindow
-    @State private var loadMessage: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -22,14 +21,17 @@ struct ServerPanel: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                if s.starting || s.stopping {
-                    ProgressView().controlSize(.small)
-                } else {
+                switch s.phase {
+                case .stopped:
+                    Button("启动") { s.start() }
+                        .controlSize(.small)
+                case .running, .standby:
                     // 待命态服务进程在跑，按钮应当是「停止」而不是「启动」
-                    Button(s.running || s.standby ? "停止" : "启动") {
-                        s.running || s.standby ? s.stop() : s.start()
-                    }
-                    .controlSize(.small)
+                    Button("停止") { s.stop() }
+                        .controlSize(.small)
+                default:
+                    // 启动、切换、恢复、停止途中不给按钮：加载中点「启动」会把正在加载的进程杀掉重来
+                    ProgressView().controlSize(.small)
                 }
             }
 
@@ -37,29 +39,29 @@ struct ServerPanel: View {
                 DownloadBanner(s: s, compact: true)
             }
 
-            if s.standby {
-                // 待命：服务活着但没模型。把原因摆出来，并给出选模型的入口
-                VStack(alignment: .leading, spacing: 6) {
-                    if !s.loadError.isEmpty {
-                        Text(s.loadError)
-                            .font(.system(size: 10))
-                            .foregroundStyle(.orange)
-                            .lineLimit(3)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    modelPicker
-                }
+            if let p = s.health.pending {
+                pendingRow(p)
             }
 
-            if s.running {
+            if s.phase == .standby && !s.loadError.isEmpty {
+                // 待命：服务活着但没模型。把原因摆出来，下面给出选模型的入口
+                Text(s.loadError)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.orange)
+                    .lineLimit(3)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if s.phase == .running || s.phase == .standby || s.phase == .switching {
                 modelPicker
-                if let m = loadMessage {
-                    Text(m)
-                        .font(.system(size: 10))
-                        .foregroundStyle(m.contains("失败") || m.contains("不") ? .orange : .green)
-                        .lineLimit(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            }
+
+            // 等草稿时上面那行已常驻说明，回执不再重复
+            if let r = s.receipt, !(r.kind == .pending && s.health.pending != nil) {
+                receiptRow(r)
+            }
+
+            if s.phase == .running {
                 metrics
             }
         }
@@ -75,14 +77,20 @@ struct ServerPanel: View {
     }
 
     private var subtitle: String {
-        if s.stopping { return "停止中，正在把缓存写盘…" }
-        if s.starting { return "启动中，加载模型…" }
-        if s.standby { return "待命 · 未加载模型" }
-        guard s.running else { return "已停止" }
-        var parts = ["运行中"]
-        if s.stats.uptime > 0 { parts.append("已运行 " + Self.uptimeText(s.stats.uptime)) }
-        if !s.config.enableThinking { parts.append("思考已关") }
-        return parts.joined(separator: " · ")
+        let loading = s.loadingModel.isEmpty ? "模型" : " " + Self.shortModelName(s.loadingModel)
+        switch s.phase {
+        case .stopping:   return "停止中，正在把缓存写盘…"
+        case .starting:   return "启动中，加载\(loading)…"
+        case .switching:  return "切换中，加载\(loading)…"
+        case .recovering: return "恢复中，推理引擎异常退出，正在重启…"
+        case .standby:    return "待命 · 未加载模型"
+        case .stopped:    return "已停止"
+        case .running:
+            var parts = ["运行中"]
+            if s.stats.uptime > 0 { parts.append("已运行 " + Self.uptimeText(s.stats.uptime)) }
+            if !s.config.enableThinking { parts.append("思考已关") }
+            return parts.joined(separator: " · ")
+        }
     }
 
     static func uptimeText(_ secs: Double) -> String {
@@ -98,22 +106,32 @@ struct ServerPanel: View {
             Image(systemName: "shippingbox")
                 .font(.system(size: 9))
                 .foregroundStyle(.secondary)
-            if s.switching {
+            if s.phase == .switching {
                 Text("切换中…").font(.system(size: 11)).foregroundStyle(.orange)
                 ProgressView().controlSize(.small)
             } else if s.models.isEmpty {
-                Text(s.currentModel.isEmpty ? "—" : s.currentModel)
+                Text(s.currentName.isEmpty ? "—" : s.currentName)
                     .font(.system(size: 11)).lineLimit(1)
             } else {
                 Menu {
-                    ForEach(s.models) { m in
+                    // 能用的在前；splash 不支持的置灰列在后面并写明原因，免得点了才知道不行
+                    ForEach(s.models.filter(\.supported)) { m in
                         Button {
-                            if m.id != s.currentModel { s.switchTo(m) }
+                            s.switchTo(m)
                         } label: {
                             HStack {
-                                if m.id == s.currentModel { Image(systemName: "checkmark") }
-                                // 菜单里空间宽松，给完整名 + 体积
-                                Text("\(m.id)  ·  \(String(format: "%.1f", m.sizeGB))GB")
+                                if s.isCurrent(m) { Image(systemName: "checkmark") }
+                                // 菜单里空间宽松，给完整名 + 格式、体积、家族等
+                                Text("\(m.id)  ·  \(m.detailText)")
+                            }
+                        }
+                    }
+                    let unusable = s.models.filter { !$0.supported }
+                    if !unusable.isEmpty {
+                        Section("不可用") {
+                            ForEach(unusable) { m in
+                                Button("\(m.id)  ·  \(m.reason.isEmpty ? "splash 不支持" : m.reason)") {}
+                                    .disabled(true)
                             }
                         }
                     }
@@ -121,14 +139,14 @@ struct ServerPanel: View {
                     Button("从目录加载…") { pickDirectory() }
                     Button("刷新列表") { s.refreshModels() }
                 } label: {
-                    Text(Self.shortModelName(s.currentModel))
+                    Text(Self.shortModelName(s.currentName))
                         .font(.system(size: 11))
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
                 .menuStyle(.borderlessButton)
                 .frame(maxWidth: 210, alignment: .leading)   // 不再 fixedSize，避免撑破面板
-                .help(s.currentModel)                        // 完整名放悬停提示
+                .help(s.currentName)                         // 完整名放悬停提示
             }
             Spacer(minLength: 0)
         }
@@ -136,6 +154,7 @@ struct ServerPanel: View {
 
     /// 打开系统目录选择器，选中后校验并加载。
     /// 服务端本就支持任意路径，这里只是补上入口——模型未必都放在扫描目录里。
+    /// 结果走回执，显示在面板上
     private func pickDirectory() {
         let panel = NSOpenPanel()
         panel.title = "选择模型目录"
@@ -146,10 +165,50 @@ struct ServerPanel: View {
         panel.directoryURL = URL(fileURLWithPath: Target.modelRoot)
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        s.loadFromPath(url.path) { msg in
-            loadMessage = msg
-            DispatchQueue.main.asyncAfter(deadline: .now() + 8) { loadMessage = nil }
+        s.loadFromPath(url.path) { _ in }
+    }
+
+    /// 等草稿：服务端在后台下配套的草稿模型，下完自动切过去。常驻显示，
+    /// 免得用户以为点了切换没反应
+    private func pendingRow(_ p: ServerAPI.Health.Pending) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "hourglass")
+                .font(.system(size: 9))
+                .foregroundStyle(.blue)
+            Text(Self.pendingText(p, download: s.download))
+                .font(.system(size: 10))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
+    }
+
+    /// 「等草稿下载 45% · 下完切到 Qwen3.8-27B」，进度取 /hub/status 里那个草稿的下载
+    static func pendingText(_ p: ServerAPI.Health.Pending, download d: DownloadState) -> String {
+        let name = shortModelName(p.model.isEmpty ? (p.path as NSString).lastPathComponent : p.model)
+        guard !p.draftRepo.isEmpty, d.repo.caseInsensitiveCompare(p.draftRepo) == .orderedSame else {
+            return "等草稿下载 · 下完切到 \(name)"
+        }
+        switch d.status {
+        case "running" where d.percent > 0:
+            return String(format: "等草稿下载 %.0f%% · 下完切到 %@", d.percent, name)
+        case "done":
+            return "草稿已下完 · 正在切到 \(name)"
+        case "stopped":
+            return "草稿下载已停止 · 点「继续」下完后切到 \(name)"
+        default:
+            return "等草稿下载 · 下完切到 \(name)"
+        }
+    }
+
+    /// 上一次切换 / 加载的结果，留到下一次操作。颜色看服务端给的 ok / pending，不猜文案
+    private func receiptRow(_ r: Receipt) -> some View {
+        let color: Color = r.kind == .ok ? .green : r.kind == .pending ? .blue : .orange
+        return Text(r.text)
+            .font(.system(size: 10))
+            .foregroundStyle(color)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     /// 模型名可能很长（如 Huihui-Qwen3.6-35B-A3B-Claude-4.7-Opus-abliterated-mlx-8bit），

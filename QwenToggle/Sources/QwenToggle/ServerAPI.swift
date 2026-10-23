@@ -97,6 +97,38 @@ struct AvailableModel: Identifiable, Sendable, Equatable {
     let id: String
     let path: String
     let sizeGB: Double
+    // 以下旧服务不报：不报时按能用处理，详情留空
+    var format = ""             // mlx / gguf
+    var family = ""             // splash 判定的模型家族，如 Qwen3.6-35B-A3B
+    var supported = true
+    var reason = ""             // 不能用的原因
+    var draftReady: Bool?       // 配套草稿模型是否已下好；没下好时首次切换要先下 1–4 GB
+    var vision = false          // 能看图
+
+    /// 菜单里模型名后面那串说明，如「GGUF · 17.6GB · Qwen3.8-27B · 能看图 · 草稿就绪」
+    var detailText: String {
+        var parts: [String] = []
+        if !format.isEmpty { parts.append(format.uppercased()) }
+        parts.append(String(format: "%.1fGB", sizeGB))
+        if !family.isEmpty { parts.append(family) }
+        if vision { parts.append("能看图") }
+        if let d = draftReady { parts.append(d ? "草稿就绪" : "草稿待下载") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// /models/available 的结果
+struct ModelList: Sendable, Equatable {
+    var current = ""
+    var currentPath = ""
+    var models: [AvailableModel] = []
+}
+
+/// 一次模型操作（切换、从目录加载）的结果，留在面板上直到下一次操作
+struct Receipt: Sendable, Equatable {
+    enum Kind: Sendable, Equatable { case ok, pending, failed }
+    var kind: Kind
+    var text: String
 }
 
 /// 任意目录的模型信息（用于「从目录加载」）
@@ -205,25 +237,59 @@ enum ServerAPI {
         }
     }
 
-    /// /health 的三种结果。模型加载期间服务还没开始监听，探到的是 down；
+    /// /health 的结果。旧服务只报 ok / standby，且加载模型期间还没开始监听（探到的是 down）；
+    /// 新服务加载期间照常应答 loading，并说明在加载什么、为什么加载。
     /// 加载失败后服务照常监听但没有模型，是 standby（error 说明原因）。
-    enum Health: Sendable, Equatable {
-        case down
-        case standby(error: String)
-        case ok(model: String)
+    struct Health: Sendable, Equatable {
+        enum Status: Sendable, Equatable { case down, standby, loading, ok }
+        struct Loading: Sendable, Equatable {
+            var model = ""
+            var reason = ""         // startup / switch / recover
+        }
+        /// 缺草稿模型时，服务端先在后台下草稿，下完自动切到这个模型
+        struct Pending: Sendable, Equatable {
+            var model = ""
+            var path = ""
+            var draftRepo = ""
+        }
+
+        var status: Status = .down
+        var model = ""
+        var modelPath = ""
+        var error = ""
+        var loading: Loading?
+        var pending: Pending?
 
         /// 服务进程在、管理接口（下载、切模型）可用
-        var reachable: Bool { if case .down = self { return false }; return true }
+        var reachable: Bool { status != .down }
         /// 模型已加载，可以推理
-        var ready: Bool { if case .ok = self { return true }; return false }
+        var ready: Bool { status == .ok }
     }
 
     static func health() -> Health {
-        guard let j = get("/health", timeout: 2) else { return .down }
-        if (j["status"] as? String) == "ok" {
-            return .ok(model: j["model"] as? String ?? "")
+        parseHealth(get("/health", timeout: 2))
+    }
+
+    static func parseHealth(_ j: [String: Any]?) -> Health {
+        // 没有 status 的 JSON 不是本服务的应答（比如 1234 端口被 LM Studio 占着），按连不上处理
+        guard let j, let status = j["status"] as? String else { return Health() }
+        var h = Health()
+        switch status {
+        case "ok":      h.status = .ok
+        case "loading": h.status = .loading
+        default:        h.status = .standby
         }
-        return .standby(error: j["error"] as? String ?? "")
+        h.model = j["model"] as? String ?? ""
+        h.modelPath = j["model_path"] as? String ?? ""
+        h.error = j["error"] as? String ?? ""
+        if let l = j["loading"] as? [String: Any] {
+            h.loading = .init(model: l["model"] as? String ?? "", reason: l["reason"] as? String ?? "")
+        }
+        if let p = j["pending"] as? [String: Any] {
+            h.pending = .init(model: p["model"] as? String ?? "", path: p["path"] as? String ?? "",
+                              draftRepo: p["draft_repo"] as? String ?? "")
+        }
+        return h
     }
 
     /// 本机内存（GiB）。面板上的内存一律按 GiB 显示：128GB 的机器显示 128，而不是十进制的 137
@@ -286,21 +352,59 @@ enum ServerAPI {
         return j["changed"] as? [String] ?? []
     }
 
-    /// 扫描到的可用模型 + 当前在用的
-    static func availableModels() -> (current: String, models: [AvailableModel]) {
-        guard let j = get("/models/available", timeout: 5) else { return ("", []) }
-        let cur = j["current"] as? String ?? ""
-        let arr = (j["models"] as? [[String: Any]]) ?? []
-        return (cur, arr.compactMap { d in
-            guard let id = d["id"] as? String, let p = d["path"] as? String else { return nil }
-            return AvailableModel(id: id, path: p, sizeGB: d["size_gb"] as? Double ?? 0)
-        })
+    /// 扫描到的可用模型 + 当前在用的。拿不到时为 nil，调用方保留旧列表。
+    /// 新服务要逐个检查模型能否加载，给足超时
+    static func availableModels() -> ModelList? {
+        guard let j = get("/models/available", timeout: 15) else { return nil }
+        return parseModels(j)
     }
 
-    /// 切换模型。加载要几十秒，超时给足。
-    static func switchModel(_ m: AvailableModel) -> String {
-        let j = post("/model/switch", ["path": m.path, "model_id": m.id], timeout: 600)
-        return (j?["message"] as? String) ?? "切换失败（无响应）"
+    static func parseModels(_ j: [String: Any]) -> ModelList {
+        var l = ModelList()
+        l.current = j["current"] as? String ?? ""
+        l.currentPath = j["current_path"] as? String ?? ""
+        l.models = ((j["models"] as? [[String: Any]]) ?? []).compactMap { d in
+            guard let id = d["id"] as? String, let p = d["path"] as? String else { return nil }
+            var m = AvailableModel(id: id, path: p, sizeGB: d["size_gb"] as? Double ?? 0)
+            m.format = d["format"] as? String ?? ""
+            m.family = d["family"] as? String ?? ""
+            m.supported = d["supported"] as? Bool ?? true
+            m.reason = d["reason"] as? String ?? ""
+            m.draftReady = d["draft_ready"] as? Bool
+            m.vision = d["vision"] as? Bool ?? false
+            return m
+        }
+        return l
+    }
+
+    /// 当前模型以路径为准：服务端曾一直把 id 报成启动参数里的 "local"，按 id 比永远对不上，
+    /// 点当前模型还会白白重载一遍。服务端没报路径时才退回按 id 比
+    static func isCurrent(_ m: AvailableModel, path: String, id: String) -> Bool {
+        if !path.isEmpty { return samePath(m.path, path) }
+        return !id.isEmpty && m.id == id
+    }
+
+    static func samePath(_ a: String, _ b: String) -> Bool {
+        (a as NSString).standardizingPath == (b as NSString).standardizingPath
+    }
+
+    /// 切换模型（path 可以不在扫描目录内）。加载要几十秒，超时给足
+    static func switchModel(path: String, id: String, timeout: TimeInterval) -> Receipt {
+        let r = postDetailed("/model/switch", ["path": path, "model_id": id], timeout: timeout)
+        return parseSwitch(r.json, error: r.error)
+    }
+
+    /// 成败只看 ok / pending 字段，不在文案里找「失败」：服务端措辞一变，
+    /// 成功会被标成失败（或反过来）
+    static func parseSwitch(_ j: [String: Any]?, error: String?) -> Receipt {
+        guard let j else { return Receipt(kind: .failed, text: "切换失败：\(error ?? "服务无响应")") }
+        let msg = j["message"] as? String ?? j["error"] as? String ?? ""
+        if j["pending"] as? Bool == true {
+            return Receipt(kind: .pending, text: msg.isEmpty ? "缺少配套的草稿模型，已开始下载，下完自动切换" : msg)
+        }
+        let ok = j["ok"] as? Bool ?? false
+        return Receipt(kind: ok ? .ok : .failed,
+                       text: msg.isEmpty ? (ok ? "已切换" : "切换失败（服务端未说明原因）") : msg)
     }
 
     /// 检查任意目录能否作为模型加载
@@ -321,12 +425,6 @@ enum ServerAPI {
         i.moe = j["moe"] as? String ?? ""
         i.context = j["context"] as? Int ?? 0
         return i
-    }
-
-    /// 按绝对路径切换模型（不要求在扫描目录内）
-    static func switchToPath(_ path: String, id: String) -> String {
-        let j = post("/model/switch", ["path": path, "model_id": id], timeout: 900)
-        return (j?["message"] as? String) ?? "切换失败（无响应）"
     }
 
     static func contexts() -> [RequestSummary] {
