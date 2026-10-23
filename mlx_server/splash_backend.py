@@ -8,7 +8,7 @@ splash（github.com/incoai/splash）是 Apple Silicon 上的推理引擎，靠 D
   - splash 只加载它自己准备过的目录：prepare_local_model 把模型和草稿链接成一个
     目录，再交给它的服务进程。这些步骤都用 splash 自带的 Python 跑，本服务自己
     不需要装任何推理依赖。
-  - 每个模型家族要配一个专门训练的草稿模型（约 1 GB），家族由 splash 引擎按
+  - 每个模型家族要配一个专门训练的草稿模型（1–4 GB），家族由 splash 引擎按
     config.json 判定，与目录名无关。
 """
 

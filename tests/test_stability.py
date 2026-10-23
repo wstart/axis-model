@@ -275,3 +275,41 @@ def test_missing_draft_is_downloaded_then_loaded(tmp_path, monkeypatch):
             break
         time.sleep(0.05)
     assert b.ready and loaded == ["Qwen3.8-27B-DFlash2"]
+
+
+def test_switch_to_model_without_draft_keeps_current_one(tmp_path, monkeypatch):
+    """切到缺草稿的模型时要先下草稿（27B 的 3.85 GB 实测 31 分钟），这期间正在用的
+    模型不能先被停掉，否则服务整段时间都在待命；下完再自动切过去。"""
+    target = tmp_path / "Qwen3.8-27B-4bit"
+    target.mkdir()
+    (target / "config.json").write_text("{}")
+    dl = FakeDownloader()
+    monkeypatch.setattr(server, "DOWNLOADER", dl)
+    monkeypatch.setattr(server, "MODEL_ROOTS", [str(tmp_path)])
+    monkeypatch.setattr(server, "start_download", lambda repo, subdir="": dl.start(repo))
+    monkeypatch.setattr(server, "time", SimpleNamespace(time=time.time, sleep=lambda s: None))
+    monkeypatch.setattr(server.splash_backend, "installed", lambda: True)
+    monkeypatch.setattr(server.splash_backend, "family", lambda p: "Qwen3.8-27B")
+    monkeypatch.setattr(server.splash_backend, "draft_repo", lambda f: "incoai/Qwen3.8-27B-DFlash2")
+    monkeypatch.setattr(server.splash_backend, "prepare", lambda p, d: p)
+    stops: list[int] = []
+    monkeypatch.setattr(server.splash_backend.Splash, "stop", lambda self: stops.append(1))
+    monkeypatch.setattr(server.splash_backend.Splash, "start", lambda self, p, mid: 1.0)
+    monkeypatch.setattr(server.splash_backend.Splash, "alive", property(lambda self: True))
+
+    b = server.Backend("", "local", None, port=1)
+    b.model_path, b.model_id = "/models/Qwen3.6-35B-A3B-8bit", "Qwen3.6-35B-A3B-8bit"
+    msg = b.load(str(target))
+    assert "已开始下载" in msg and "当前模型继续可用" in msg
+    assert not stops and b.ready and b.model_id == "Qwen3.6-35B-A3B-8bit"
+
+    draft = tmp_path / "Qwen3.8-27B-DFlash2"
+    draft.mkdir()
+    (draft / "config.json").write_text("{}")
+    (draft / "model.safetensors").write_bytes(b"x")
+    dl.state["status"] = "done"
+    for _ in range(100):
+        if b.model_id == "Qwen3.8-27B-4bit":
+            break
+        time.sleep(0.05)
+    assert b.model_id == "Qwen3.8-27B-4bit" and stops == [1]

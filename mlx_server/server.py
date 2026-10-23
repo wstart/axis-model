@@ -327,6 +327,7 @@ class Backend:
         self.splash = splash_backend.Splash(port, cache_dir, MODEL_ALIAS)
         self._load_error: Exception | None = None
         self._lock = threading.Lock()
+        self._pending: tuple[str, str] | None = None    # 等草稿下完再切过去的模型
 
         # 没有模型也要把服务起起来：下载模型的接口本身就跑在这个服务里，
         # 没模型就退出的话，新机器上用户永远没法通过应用下载第一个模型。
@@ -347,22 +348,35 @@ class Backend:
     def load(self, path: str, model_id: str = "") -> str:
         """加载或切换模型，返回给用户看的结果（失败时含「失败」二字）。
 
-        先停旧的再起新的：两份几十 GB 的权重同时在内存里放不下。
+        旧模型还在服务时，先把检查和准备都做完（家族、草稿、准备目录）：缺草稿要
+        下载几十分钟，这期间不能让服务待命。都通过了才停旧的起新的——两份
+        几十 GB 的权重同时在内存里放不下。
         """
         p = Path(path).expanduser()
         with self._lock:
             t = time.time()
-            old = self.model_id if self.model_path else ""
-            self.model_path = ""
-            self.splash.stop()
+            self._pending = None        # 又选了别的模型，之前等草稿的那个不再自动切
             try:
                 if not splash_backend.installed():
                     raise SplashError(splash_backend.INSTALL_HINT)
                 if not (p / "config.json").exists():
                     raise SplashError(f"路径不存在或不是模型目录：{p}")
                 draft = self._draft(splash_backend.family(p), p, model_id)
+                prepared = splash_backend.prepare(p, draft)
+            except (SplashError, OSError, subprocess.SubprocessError) as e:
+                if self.ready:
+                    print(f"[加载] 失败，当前模型不变：{e}", flush=True)
+                else:
+                    self._load_error = e
+                    print(f"[加载] 失败，进入待命模式：{e}", flush=True)
+                return f"加载失败：{e}"
+
+            old = self.model_id if self.model_path else ""
+            self.model_path = ""
+            self.splash.stop()
+            try:
                 print(f"[加载] {p.name}（草稿 {draft.name}）", flush=True)
-                self.splash.start(splash_backend.prepare(p, draft), model_id or p.name)
+                self.splash.start(prepared, model_id or p.name)
             except (SplashError, OSError, subprocess.SubprocessError) as e:
                 self._load_error = e
                 print(f"[加载] 失败，进入待命模式：{e}", flush=True)
@@ -389,18 +403,20 @@ class Backend:
             return draft
         r = start_download(repo) if DOWNLOADER else {"ok": False, "error": "下载器不可用"}
         if not r.get("ok"):
-            raise SplashError(f"缺少配套的草稿模型 {repo}（约 1 GB），"
+            raise SplashError(f"缺少配套的草稿模型 {repo}（1–4 GB），"
                               f"请在「模型库」下载：{r.get('error')}")
-        threading.Thread(target=self._load_after_download,
-                         args=(repo, str(model_dir), model_id), daemon=True).start()
-        raise SplashError(f"缺少配套的草稿模型 {repo}（约 1 GB），已开始下载，下完自动加载")
+        self._pending = (str(model_dir), model_id)
+        threading.Thread(target=self._load_after_download, args=(repo,), daemon=True).start()
+        raise SplashError(f"缺少配套的草稿模型 {repo}（1–4 GB），已开始下载，下完自动"
+                          + ("切换，当前模型继续可用" if self.ready else "加载"))
 
-    def _load_after_download(self, repo: str, path: str, model_id: str):
+    def _load_after_download(self, repo: str):
         while DOWNLOADER.status().get("status") == "running":
             time.sleep(5)
-        # 期间用户若已换上别的模型，就不去打扰
-        if splash_backend.find_draft(repo, MODEL_ROOTS) and not self.ready:
-            print(f"[加载] {self.load(path, model_id)}", flush=True)
+        # 期间用户若又选了别的模型，_pending 已被清掉，就不去打扰
+        pending = self._pending
+        if pending and splash_backend.find_draft(repo, MODEL_ROOTS):
+            print(f"[加载] {self.load(*pending)}", flush=True)
 
 
 # ---------------- HTTP ----------------
