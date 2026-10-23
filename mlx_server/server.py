@@ -11,6 +11,7 @@ splash 负责推理本身（DFlash2 推测解码、前缀缓存、Anthropic / Op
 运行时接口：
   POST /v1/messages        Anthropic 协议（支持 stream），转发给 splash
   POST /chat/completions   OpenAI/DeepSeek 协议（dsh 用），转发给 splash
+  GET  /                   网页聊天（splash 自带的页面，对话经本服务转发）
   GET  /v1/models          模型列表
   GET  /stats              TPM / RPM / 缓存命中率 / 内存
   GET  /contexts           最近请求摘要
@@ -26,6 +27,7 @@ import argparse
 import http.client
 import json
 import os
+import re
 import select
 import signal
 import socket
@@ -73,6 +75,10 @@ def memory_stats() -> dict[str, Any]:
 ENGINE: backend.Backend | None = None
 # 只服务本机：Host 必须是这几个名字之一（端口为本服务端口或省略）
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
+# splash 自带的网页聊天：页面与它引用的图标、静态资源原样取自 splash。
+# 资源名只认单段文件名，免得 ../ 之类的写法借道读到 splash 的其他接口
+CHAT_PAGE = ("/", "/favicon.ico")
+CHAT_ASSET = re.compile(r"/chat-assets/\w[\w.-]*")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -173,13 +179,19 @@ class Handler(BaseHTTPRequestHandler):
                         "model": ENGINE.model_id if ENGINE.ready else "",
                         "error": str(ENGINE._load_error) if ENGINE._load_error else ""})
         elif path in ("/v1/models", "/api/v0/models", "/models"):
+            # 网页聊天按 input_modalities 决定给不给上传图片
+            vision = getattr(ENGINE, "vision", True)
+            modal = {"vision": vision,
+                     "input_modalities": ["text", "image", "pdf"] if vision else ["text"]}
             self._json({"object": "list", "data": [
                 {"id": backend.MODEL_ALIAS, "object": "model", "type": "llm",
                  "state": "loaded", "owned_by": "splash",
-                 "backing_model": ENGINE.model_id},
+                 "backing_model": ENGINE.model_id, **modal},
                 {"id": ENGINE.model_id, "object": "model", "type": "llm",
-                 "state": "loaded", "owned_by": "splash"},
+                 "state": "loaded", "owned_by": "splash", **modal},
             ]})
+        elif path in CHAT_PAGE or CHAT_ASSET.fullmatch(path):
+            self._passthrough("GET", path)
         elif path == "/stats":
             s = ENGINE.stats.snapshot()
             s["model"] = ENGINE.model_id
@@ -302,6 +314,25 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": f"未知路径 {path}"}, 404)
 
     # -- 转发 --
+
+    def _passthrough(self, method: str, path: str):
+        """原样取自 splash，状态码与 Content-Type 照搬（网页聊天页与静态资源等）。"""
+        assert ENGINE
+        conn = http.client.HTTPConnection("127.0.0.1", ENGINE.splash.port, timeout=30)
+        try:
+            conn.request(method, path)
+            resp = conn.getresponse()
+            data = resp.read()
+        except (OSError, http.client.HTTPException) as e:
+            self._error(path, 503, "overloaded_error", f"推理引擎不可用：{e}")
+            return
+        finally:
+            conn.close()
+        self.send_response(resp.status)
+        self.send_header("Content-Type", resp.getheader("Content-Type") or "application/octet-stream")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
 
     def _upstream(self, path: str, body: dict[str, Any]
                   ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:

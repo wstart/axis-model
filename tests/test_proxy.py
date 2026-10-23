@@ -9,7 +9,36 @@ import socket
 
 import pytest
 
-from conftest import request
+from conftest import make_backend, request
+
+# 假 splash 额外应答的 GET：网页聊天页及其引用的资源
+PAGES = {
+    "/": ("text/html; charset=utf-8", b"<!doctype html><title>Splash</title>"),
+    "/favicon.ico": ("image/svg+xml", b"<svg/>"),
+    "/chat-assets/markdown-it-15.0.2.min.js": ("text/javascript; charset=utf-8", b"var md;"),
+    "/chat-assets/github-11.12.0.min.css": ("text/css; charset=utf-8", b".hljs{}"),
+}
+
+
+@pytest.fixture
+def splash(fake_splash):
+    """conftest 的假 splash 再加上 GET 路由。各测试里与 proxy 夹具用的是同一个实例。"""
+    fake = fake_splash
+    fake.gets = []
+    base = fake.srv.RequestHandlerClass
+
+    class H(base):
+        def do_GET(self):
+            fake.gets.append(self.path)
+            ctype, data = PAGES.get(self.path, ("application/json", b'{"error": "not found"}'))
+            self.send_response(200 if self.path in PAGES else 404)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    fake.srv.RequestHandlerClass = H
+    return fake
 
 
 def call(port: int, method: str, path: str, body=None,
@@ -109,3 +138,57 @@ def test_connection_stays_usable_after_refusal(proxy):
     r = c.getresponse()
     assert r.status == 200 and json.loads(r.read())["top_k"] == 20
     c.close()
+
+
+# ---------- 网页聊天并入 ----------
+
+def test_chat_page_and_assets_pass_through(proxy, splash):
+    """页面、图标与静态资源原样取自 splash，Content-Type 照搬，浏览器才认得 css/js。"""
+    for path, (ctype, data) in PAGES.items():
+        c = http.client.HTTPConnection("127.0.0.1", proxy, timeout=10)
+        c.request("GET", path)
+        r = c.getresponse()
+        assert (r.status, r.getheader("Content-Type"), r.read()) == (200, ctype, data)
+        c.close()
+
+
+@pytest.mark.parametrize("path", ["/chat-assets/../status", "/chat-assets/%2e%2e%2fstatus",
+                                  "/chat-assets/", "/index.html"])
+def test_only_chat_page_paths_pass_through(proxy, splash, path):
+    """splash 会把 ../ 与 %2e%2e 规范化，透传任意路径就等于把它的其他接口也暴露出去。"""
+    code, _ = request(proxy, "GET", path)
+    assert code == 404 and not splash.gets
+
+
+def test_web_chat_goes_through_proxy(proxy, splash):
+    """页面同源发出的对话请求走本服务的转发：面板的采样默认值、思考开关与统计都生效。"""
+    code, _ = call(proxy, "POST", "/v1/chat/completions", {
+        "messages": [{"role": "user", "content": "hi"}], "stream": True,
+        "stream_options": {"include_usage": True}, "reasoning_effort": "high"},
+        headers={"Origin": f"http://127.0.0.1:{proxy}"})
+    assert code == 200
+    path, body = splash.requests[-1]
+    assert path == "/v1/chat/completions" and body["model"] == "axis_model"
+    assert body["temperature"] == 0.7 and body["chat_template_kwargs"]["enable_thinking"] is False
+    _, ctx = request(proxy, "GET", "/contexts")
+    assert json.loads(ctx)["contexts"][-1]["preview"] == "hi"
+
+
+def test_models_report_input_modalities(serve, fake_splash):
+    """网页聊天读 /v1/models 的 input_modalities 决定给不给上传图片。"""
+    b = make_backend(fake_splash.port)
+    port = serve(b)
+    first = json.loads(request(port, "GET", "/v1/models")[1])["data"][0]
+    assert first["id"] == "axis_model" and "image" in first["input_modalities"]
+    b.vision = False
+    first = json.loads(request(port, "GET", "/v1/models")[1])["data"][0]
+    assert first["input_modalities"] == ["text"] and first["vision"] is False
+
+
+def test_chat_page_when_engine_is_down(serve):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        dead = s.getsockname()[1]
+    port = serve(make_backend(dead))
+    code, out = request(port, "GET", "/")
+    assert code == 503 and "推理引擎不可用" in json.loads(out)["error"]["message"]
