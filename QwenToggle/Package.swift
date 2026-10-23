@@ -12,6 +12,11 @@ let package = Package(
         .executableTarget(
             name: "QwenToggle",
             path: "Sources/QwenToggle"
-        )
+        ),
+        .testTarget(
+            name: "QwenToggleTests",
+            dependencies: ["QwenToggle"],
+            path: "Tests/QwenToggleTests"
+        ),
     ]
 )
