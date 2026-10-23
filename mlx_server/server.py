@@ -430,6 +430,16 @@ def main():
                     help="扫描可切换模型的目录，可重复")
     args = ap.parse_args()
 
+    # 先占住端口再加载模型。端口被占（另一个实例还在跑）时立刻退出并说清楚，
+    # 而不是先花几十秒把模型加载进内存才发现；加载期间管理接口就已可用
+    try:
+        srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    except OSError as e:
+        print(f"[启动] 无法监听 {args.host}:{args.port}（{e.strerror or e}），多半已有一个服务"
+              f"在运行：lsof -nP -iTCP:{args.port} -sTCP:LISTEN 查看。本进程退出，不加载模型",
+              flush=True)
+        raise SystemExit(1)
+
     if args.model_root:
         backend.MODEL_ROOTS[:] = args.model_root
     ctx_dir = Path(args.context_dir).expanduser() if args.context_dir else None
@@ -438,7 +448,9 @@ def main():
     # splash 只在本机回环上监听，端口紧挨着对外端口
     ENGINE = backend.Backend("", "", ctx_dir, cache_dir, port=args.port + 1)
     # 状态文件按端口分开：基准、测试实例也是命令行起的，共用一份会把线上服务记的模型覆盖掉
-    ENGINE.startup(args.model, args.model_id, backend.STATE_DIR / f"state-{args.port}.json")
+    state = backend.STATE_DIR / f"state-{args.port}.json"
+    threading.Thread(target=ENGINE.startup, args=(args.model, args.model_id, state),
+                     daemon=True).start()
     threading.Thread(target=ENGINE.watch, daemon=True).start()
 
     # launchd 停服务发的是 SIGTERM：先让 splash 把前缀缓存写盘再退出，下次启动直接接上
@@ -452,8 +464,7 @@ def main():
     signal.signal(signal.SIGTERM, _on_term)
     signal.signal(signal.SIGINT, _on_term)
 
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"[就绪] http://{args.host}:{args.port}  模型名={args.model_id}", flush=True)
+    print(f"[就绪] 管理接口 http://{args.host}:{args.port}，模型在后台加载", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

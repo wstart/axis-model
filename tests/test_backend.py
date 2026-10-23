@@ -683,6 +683,35 @@ def test_health_reports_gguf_model(fake_engine, serve, tmp_path):
     assert (eng.format, eng.family, eng.vision, eng.generation) == ("gguf", "Qwen3.8-27B", True, 1)
 
 
+# ---------- 端口冲突 ----------
+
+def test_main_exits_at_once_when_port_is_taken(monkeypatch, capsys):
+    """端口被占时应立刻退出并说清楚，而不是先花几十秒加载模型。"""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        monkeypatch.setattr(server, "ENGINE", None)
+        monkeypatch.setattr("sys.argv", ["server.py", "--model", "/nonexistent",
+                                         "--port", str(s.getsockname()[1])])
+        with pytest.raises(SystemExit) as e:
+            server.main()
+    assert e.value.code == 1
+    assert server.ENGINE is None
+    assert "无法监听" in capsys.readouterr().out
+
+
+def test_splash_refuses_port_held_by_another_process(monkeypatch):
+    """别的进程占着 splash 端口时，不能把它的 /ready 当成自己的模型就绪。"""
+    popen = []
+    monkeypatch.setattr(splash_backend.subprocess, "Popen", lambda *a, **k: popen.append(1))
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        s.listen()
+        with pytest.raises(SplashError, match="已被其他进程占用"):
+            splash_backend.Splash(s.getsockname()[1], None, "axis_model").start(Path("/p"), "m")
+    assert not popen
+
+
 # ---------- 其他 ----------
 
 def test_config_has_no_repetition_settings():
@@ -697,3 +726,129 @@ def test_draft_repo_falls_back_when_registry_unreadable(monkeypatch):
         [], 1, stdout="", stderr="ModuleNotFoundError: No module named 'install.families'"))
     assert splash_backend.draft_repo("Qwen3.8-27B") == "incoai/Qwen3.8-27B-DFlash2"
     assert splash_backend.draft_repo("Qwen3.8-Flash-Next") == "incoai/Qwen3.8-Flash-Next-DFlash2"
+
+
+# ---------- 真模型（设 AXIS_GGUF_MODEL 才跑）----------
+#
+#   AXIS_GGUF_MODEL=~/Desktop/model/Qwen3.8-27B-GGUF-UD-Q4_K_XL \
+#   AXIS_MTP_MODEL=~/Desktop/model/Qwen3.8-27B-MTP-8bit \
+#   AXIS_SPLASH_ARGS="--max-memory 24G" python3 -m pytest tests/test_backend.py -k live -s
+#
+# splash 用 1301 端口（并行开发约定的测试端口段 1300–1309）。加载约 20 秒，
+# 内存占用与模型相当。
+
+GGUF = os.path.expanduser(os.environ.get("AXIS_GGUF_MODEL", ""))
+live = pytest.mark.skipif(not GGUF or not splash_backend.installed(),
+                          reason="设 AXIS_GGUF_MODEL 并安装 splash 后才跑")
+
+
+@pytest.fixture(scope="module")
+def live_engine(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("live")
+    eng = backend.Backend("", "", tmp / "ctx", tmp / "cache", port=1301)
+    eng.startup(GGUF, "local", tmp / "state.json")
+    assert eng.ready, eng._load_error
+    yield eng
+    with eng._lock:
+        eng._serving = None         # 免得看门狗把停掉的 splash 又拉起来
+        eng.splash.stop()
+
+
+def red_png(n: int = 32) -> str:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    rows = b"".join(b"\x00" + b"\xff\x00\x00" * n for _ in range(n))
+    png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+    return base64.b64encode(png).decode()
+
+
+def ask(port: int, body: dict) -> dict:
+    code, out = request(port, "POST", "/v1/messages", body)
+    assert code == 200, out
+    return json.loads(out)
+
+
+@live
+def test_live_gguf_family_and_listing():
+    d = Path(GGUF)
+    assert splash_backend.family(d) == "Qwen3.8-27B"
+    m = next(m for m in backend.discover_models([str(d.parent)]) if m["path"] == str(d))
+    assert m["supported"] and m["format"] == "gguf" and m["draft_ready"], m
+
+
+@live
+def test_live_gguf_sees_image(live_engine, serve):
+    assert live_engine.format == "gguf" and live_engine.vision
+    port = serve(live_engine)
+    r = ask(port, {"max_tokens": 50, "messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": red_png()}},
+        {"type": "text", "text": "What color is this image? Answer with one word."}]}]})
+    text = "".join(b.get("text", "") for b in r["content"])
+    print("颜色回答:", text)
+    assert "red" in text.lower()
+
+
+@live
+def test_live_tool_call(live_engine, serve):
+    port = serve(live_engine)
+    tool = {"name": "Read", "description": "Read a file from the local filesystem.",
+            "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}},
+                             "required": ["file_path"]}}
+    r = ask(port, {"max_tokens": 300, "tools": [tool],
+                   "system": "You are Claude Code, an interactive CLI tool. Use tools to act.",
+                   "messages": [{"role": "user", "content": "Read /work/app/main.py"}]})
+    call = next(b for b in r["content"] if b["type"] == "tool_use")
+    print("工具调用:", call)
+    assert r["stop_reason"] == "tool_use" and call["input"]["file_path"] == "/work/app/main.py"
+
+
+@live
+@pytest.mark.skipif(not os.environ.get("AXIS_MTP_MODEL"), reason="设 AXIS_MTP_MODEL 才跑")
+def test_live_failed_switch_rolls_back(live_engine, serve, monkeypatch, tmp_path):
+    mtp = os.path.expanduser(os.environ["AXIS_MTP_MODEL"])
+    port = serve(live_engine)
+    # 正常路径：MTP 头在准备之前就被拦下，原模型不停
+    gen = live_engine.generation
+    r = json.loads(request(port, "POST", "/model/switch", {"path": mtp})[1])
+    print("切到 MTP:", r)
+    assert r["ok"] is False and "MTP" in r["message"] and live_engine.generation == gen
+    # 绕过这道检查让 splash 真去加载它（prepare_local_model 是收的），起不来时要用原模型
+    # 的准备目录把它恢复回来。准备目录放临时目录，不往 splash 自己的模型库里添东西
+    draft = splash_backend.find_draft("incoai/Qwen3.8-27B-DFlash2", [str(Path(mtp).parent)])
+    r = splash_backend._python(
+        "import sys\nfrom install.local import prepare_local_model\n"
+        "print(prepare_local_model(sys.argv[1], draft=sys.argv[2], language_only=True,"
+        " models_dir=sys.argv[3]))", mtp, str(draft), str(tmp_path), timeout=600)
+    prepared = Path(r.stdout.strip().splitlines()[-1])
+    real = splash_backend.prepare
+    monkeypatch.setattr(splash_backend, "prepare",
+                        lambda d, dr: prepared if str(d) == mtp else real(d, dr))
+    monkeypatch.setitem(backend._CHECKED, mtp, (Path(mtp).stat().st_mtime_ns, {
+        "format": "mlx", "family": "Qwen3.8-27B", "vision": False, "supported": True, "reason": ""}))
+    t = time.time()
+    r = json.loads(request(port, "POST", "/model/switch", {"path": mtp})[1])
+    print(f"强制加载 MTP 后回滚（{time.time() - t:.1f}s）:", r)
+    assert r["ok"] is False and "已恢复原模型" in r["message"]
+    assert live_engine.ready and live_engine.model_path == GGUF
+    assert live_engine.generation == gen + 1
+    assert "pong" in ask(port, {"max_tokens": 20, "messages": [
+        {"role": "user", "content": "Reply with exactly one word: pong"}]})["content"][-1]["text"].lower()
+
+
+@live
+def test_live_watchdog_recovers_killed_splash(live_engine, serve):
+    port = serve(live_engine)
+    gen = live_engine.generation
+    threading.Thread(target=live_engine.watch, daemon=True).start()
+    t = time.time()
+    live_engine.splash.proc.kill()            # 相当于 kill -9
+    while time.time() - t < 90 and not (live_engine.ready and live_engine.generation > gen):
+        time.sleep(0.5)
+    took = time.time() - t
+    print(f"kill -9 后 {took:.1f}s 恢复")
+    assert live_engine.ready and took < 40
+    assert "pong" in ask(port, {"max_tokens": 20, "messages": [
+        {"role": "user", "content": "Reply with exactly one word: pong"}]})["content"][-1]["text"].lower()

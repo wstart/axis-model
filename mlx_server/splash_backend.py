@@ -24,6 +24,7 @@ import os
 import re
 import shlex
 import signal
+import socket
 import struct
 import subprocess
 import tempfile
@@ -348,6 +349,15 @@ class Splash:
     def start(self, prepared: Path, model_id: str, timeout: float = 900) -> float:
         """启动并等到 /ready，返回耗时。失败时抛出带日志末尾的 SplashError。"""
         self.stop()
+        # 端口上已有别的进程（上次残留的 splash、另一个服务实例）时，下面等 /ready
+        # 会把对方的就绪当成自己的，换上来的其实是别人的模型
+        try:
+            socket.create_connection(("127.0.0.1", self.port), timeout=1).close()
+        except OSError:
+            pass
+        else:
+            raise SplashError(f"端口 {self.port} 已被其他进程占用，splash 无法启动"
+                              f"（lsof -nP -iTCP:{self.port} -sTCP:LISTEN 可查是谁）")
         cmd = [str(PYTHON), "-P", "-u", "-m", "server.server", str(prepared),
                # --model 只是 splash 内部的标识，要求 OWNER/REPO 形式
                "--model", "local/" + re.sub(r"[^\w.-]", "-", model_id),
