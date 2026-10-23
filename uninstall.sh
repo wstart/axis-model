@@ -35,6 +35,14 @@ if (( PURGE )); then
         [[ "$a" =~ ^[Yy] ]] && rm -rf "$MODEL_ROOT" && printf "  ${GREEN}✓${NC} 模型已删除\n" \
             || printf "  ${DIM}已跳过${NC}\n"
     fi
+    # splash 自己的数据（为每个模型准备的链接目录等）不归本项目管：别的程序也可能
+    # 在用 splash，只提示不删。模型删了以后这些链接就失效了
+    SPLASH_DATA="$HOME/Library/Application Support/Splash"
+    if [[ -d "$SPLASH_DATA" ]]; then
+        SZ=$(du -sh "$SPLASH_DATA" 2>/dev/null | cut -f1)
+        printf "  ${YELLOW}!${NC} splash 留下的数据（准备好的模型链接等，%s）没动，确定没有别的程序在用 splash 的话可手动删除：\n" "$SZ"
+        printf "    rm -rf \"%s\"\n" "$SPLASH_DATA"
+    fi
 else
     printf "  ${DIM}模型文件保留（加 --purge 可一并删除）${NC}\n"
 fi
