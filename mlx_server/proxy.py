@@ -16,6 +16,7 @@ FORWARD = {
     "/v1/messages/count_tokens": "/v1/messages/count_tokens",
     "/chat/completions": "/v1/chat/completions",
     "/v1/chat/completions": "/v1/chat/completions",
+    "/v1/responses": "/v1/responses",                   # Codex 用
 }
 
 
@@ -27,7 +28,9 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str) -> dict[str, Any]
       没有按名路由的必要
     - 客户端没给的采样参数用面板上的设置补上
     - 思考开关以面板为准，除非请求自己在 chat_template_kwargs 里指定了：
-      Qwen 模板默认思考，Anthropic 的 thinking 字段又压不过模板开关
+      Qwen 模板默认思考，Anthropic 的 thinking 字段又压不过模板开关。
+      splash 里 kwargs 的 enable_thinking 也压过 Chat 的 reasoning_effort 与
+      Responses 的 reasoning.effort，三种协议同一个开关
     """
     body["model"] = MODEL_ALIAS
     if path.endswith("/count_tokens"):
@@ -37,17 +40,25 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str) -> dict[str, Any]
             body[k] = getattr(cfg, k)
     if not path.startswith("/v1/messages") and body.get("min_p") is None:
         body["min_p"] = cfg.min_p           # Anthropic 协议没有 min_p
-    if body.get("max_tokens") is None and body.get("max_completion_tokens") is None:
-        body["max_tokens"] = cfg.max_tokens
+    # Responses 的上限叫 max_output_tokens，splash 不认它的 max_tokens
+    limits = (("max_output_tokens",) if path == "/v1/responses"
+              else ("max_tokens", "max_completion_tokens"))
+    if all(body.get(k) is None for k in limits):
+        body[limits[0]] = cfg.max_tokens
     kwargs = dict(body.get("chat_template_kwargs") or {})
     kwargs.setdefault("enable_thinking", cfg.enable_thinking)
     body["chat_template_kwargs"] = kwargs
     return body
 
 
+# Responses 流式里带正文增量的事件（splash 的推理走 summary 那个）
+RESPONSES_DELTAS = ("response.output_text.delta", "response.reasoning_summary_text.delta",
+                    "response.reasoning_text.delta", "response.function_call_arguments.delta")
+
+
 class Tap:
     """从 splash 的响应里抠出 usage、正文和结束原因，用于统计与上下文留存。
-    流式响应边转发边喂进来，两种协议、流式与否都在这里统一。"""
+    流式响应边转发边喂进来，三种协议、流式与否都在这里统一。"""
 
     def __init__(self):
         self.in_tok = 0         # 整段 prompt，含命中缓存的部分
@@ -95,6 +106,27 @@ class Tap:
                     self.text.append(f.get("arguments") or "")
                 self.stop = c.get("finish_reason") or self.stop
             self._usage(ev.get("usage"))
+        elif ev.get("object") == "response":            # Responses 非流式
+            self._response(ev)
+            for item in ev.get("output") or []:
+                self._item(item)
+        elif t == "response.output_item.added":         # Responses 流式：正文随后由增量补上
+            self._item(ev.get("item") or {})
+        elif t in RESPONSES_DELTAS:
+            self.text.append(ev.get("delta") or "")
+        elif t in ("response.completed", "response.incomplete", "response.failed"):
+            self._response(ev.get("response") or {})
+
+    def _item(self, item: dict[str, Any]):
+        if item.get("type") == "function_call":
+            self.text.append(f"[tool_call {item.get('name')}] " + (item.get("arguments") or ""))
+        # 推理项的 summary 与 content 是同一段文字，取一份
+        for part in item.get("content") or item.get("summary") or []:
+            self.text.append(part.get("text") or "")
+
+    def _response(self, r: dict[str, Any]):
+        self._usage(r.get("usage"))
+        self.stop = (r.get("incomplete_details") or {}).get("reason") or r.get("status") or self.stop
 
     def _block(self, b: dict[str, Any]):
         if b.get("type") == "tool_use":
@@ -111,6 +143,11 @@ class Tap:
             self.in_tok = u["prompt_tokens"]
             self.cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
             self.out_tok = u.get("completion_tokens") or 0
+            return
+        if "input_tokens_details" in u:                 # Responses：input_tokens 也含缓存部分
+            self.in_tok = u.get("input_tokens") or 0
+            self.cached = (u["input_tokens_details"] or {}).get("cached_tokens") or 0
+            self.out_tok = u.get("output_tokens") or 0
             return
         # Anthropic：input_tokens 不含命中缓存的部分
         cached = u.get("cache_read_input_tokens") or 0

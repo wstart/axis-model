@@ -11,6 +11,8 @@ splash 负责推理本身（DFlash2 推测解码、前缀缓存、Anthropic / Op
 运行时接口：
   POST /v1/messages        Anthropic 协议（支持 stream），转发给 splash
   POST /chat/completions   OpenAI/DeepSeek 协议（dsh 用），转发给 splash
+  POST /v1/responses       OpenAI Responses 协议（Codex 用），转发给 splash；
+                           GET/DELETE /v1/responses/<id> 取、删 splash 存下的结果
   GET  /                   网页聊天（splash 自带的页面，对话经本服务转发）
   GET  /v1/models          模型列表
   GET  /stats              TPM / RPM / 缓存命中率 / 内存
@@ -79,6 +81,8 @@ LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 # 资源名只认单段文件名，免得 ../ 之类的写法借道读到 splash 的其他接口
 CHAT_PAGE = ("/", "/favicon.ico")
 CHAT_ASSET = re.compile(r"/chat-assets/\w[\w.-]*")
+# splash 存下的 Responses 结果（previous_response_id 接着用的那些）
+RESPONSE_ID = re.compile(r"/v1/responses/[\w-]+")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -190,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": ENGINE.model_id, "object": "model", "type": "llm",
                  "state": "loaded", "owned_by": "splash", **modal},
             ]})
-        elif path in CHAT_PAGE or CHAT_ASSET.fullmatch(path):
+        elif path in CHAT_PAGE or CHAT_ASSET.fullmatch(path) or RESPONSE_ID.fullmatch(path):
             self._passthrough("GET", path)
         elif path == "/stats":
             s = ENGINE.stats.snapshot()
@@ -313,6 +317,16 @@ class Handler(BaseHTTPRequestHandler):
 
         self._json({"error": f"未知路径 {path}"}, 404)
 
+    def do_DELETE(self):
+        assert ENGINE
+        path = self.path.split("?")[0]
+        if self._refused(path):
+            return
+        if RESPONSE_ID.fullmatch(path):
+            self._passthrough("DELETE", path)
+        else:
+            self._json({"error": f"未知路径 {path}"}, 404)
+
     # -- 转发 --
 
     def _passthrough(self, method: str, path: str):
@@ -418,6 +432,12 @@ class Handler(BaseHTTPRequestHandler):
                             event = "event: error\ndata: " + json.dumps(
                                 {"type": "error", "error": {"type": "api_error", "message": msg}},
                                 ensure_ascii=False)
+                        elif path == "/v1/responses":
+                            event = "event: response.failed\ndata: " + json.dumps(
+                                {"type": "response.failed", "response": {
+                                    "status": "failed",
+                                    "error": {"code": "server_error", "message": msg}}},
+                                ensure_ascii=False)
                         else:
                             event = "data: " + json.dumps(
                                 {"error": {"message": msg, "type": "server_error"}},
@@ -442,7 +462,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         elapsed = time.time() - t0
         ENGINE.stats.record(tap.in_tok, tap.out_tok, tap.cached)
-        last_user = next((m for m in reversed(body.get("messages") or [])
+        # Responses 的对话在 input（可以只是一句话），系统提示在 instructions
+        inp = body.get("input")
+        messages = body["messages"] if "messages" in body else (
+            inp if isinstance(inp, list) else [{"role": "user", "content": inp}])
+        last_user = next((m for m in reversed(messages or [])
                           if m.get("role") == "user"), {})
         content = last_user.get("content")
         if isinstance(content, list):
@@ -451,8 +475,8 @@ class Handler(BaseHTTPRequestHandler):
             "id": uuid.uuid4().hex,
             "time": t0,
             "model": ENGINE.model_id,
-            "messages": body.get("messages"),
-            "system": body.get("system"),
+            "messages": messages,
+            "system": body.get("system", body.get("instructions")),
             "tools": body.get("tools"),
             "preview": content or "",
             "raw_output": "".join(tap.text),

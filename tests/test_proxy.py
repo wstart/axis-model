@@ -9,6 +9,8 @@ import socket
 
 import pytest
 
+import backend
+import proxy
 from conftest import make_backend, request
 
 # 假 splash 额外应答的 GET：网页聊天页及其引用的资源
@@ -19,23 +21,109 @@ PAGES = {
     "/chat-assets/github-11.12.0.min.css": ("text/css; charset=utf-8", b".hljs{}"),
 }
 
+# Responses 的应答，形状照 splash 1.4 的 api_shapes.py / server.py：
+# input_tokens 含命中缓存的部分；推理项的 summary 与 content 是同一段文字
+RESPONSES_USAGE = {"input_tokens": 100, "input_tokens_details": {"cached_tokens": 90,
+                                                                  "cache_write_tokens": 10},
+                   "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 1},
+                   "total_tokens": 105}
+RESPONSES_JSON = {
+    "id": "resp_abc", "object": "response", "status": "completed", "model": "axis_model",
+    "incomplete_details": None, "error": None, "usage": RESPONSES_USAGE,
+    "output": [
+        {"id": "rs_abc_0", "type": "reasoning", "status": "completed",
+         "summary": [{"type": "summary_text", "text": "hmm"}],
+         "content": [{"type": "reasoning_text", "text": "hmm"}], "encrypted_content": None},
+        {"id": "msg_abc_1", "type": "message", "status": "completed", "role": "assistant",
+         "content": [{"type": "output_text", "text": "Hello", "annotations": []}]},
+    ],
+}
+
+
+def _event(name: str, **payload) -> bytes:
+    return b"event: %s\ndata: %s\n\n" % (name.encode(), json.dumps({"type": name, **payload}).encode())
+
+
+_CALL = {"id": "fc_abc_1", "type": "function_call", "status": "in_progress", "call_id": "c1",
+         "name": "Bash", "arguments": ""}
+RESPONSES_SSE = b"".join([
+    _event("response.created", response={"id": "resp_abc", "object": "response",
+                                         "status": "in_progress", "output": [], "usage": None}),
+    _event("response.in_progress", response={"id": "resp_abc", "object": "response",
+                                             "status": "in_progress", "output": [], "usage": None}),
+    _event("response.output_item.added", output_index=0, item={
+        "id": "msg_abc_0", "type": "message", "status": "in_progress", "role": "assistant",
+        "content": []}),
+    _event("response.output_text.delta", item_id="msg_abc_0", output_index=0, delta="Hel"),
+    _event("response.output_text.delta", item_id="msg_abc_0", output_index=0, delta="lo"),
+    _event("response.output_item.done", output_index=0, item={
+        "id": "msg_abc_0", "type": "message", "status": "completed", "role": "assistant",
+        "content": [{"type": "output_text", "text": "Hello", "annotations": []}]}),
+    _event("response.output_item.added", output_index=1, item=_CALL),
+    _event("response.function_call_arguments.delta", item_id="fc_abc_1", output_index=1,
+           delta='{"command": "ls"}'),
+    _event("response.output_item.done", output_index=1,
+           item=dict(_CALL, status="completed", arguments='{"command": "ls"}')),
+    _event("response.completed", response={"id": "resp_abc", "object": "response",
+                                           "status": "completed", "output": [],
+                                           "usage": RESPONSES_USAGE}),
+])
+
 
 @pytest.fixture
 def splash(fake_splash):
-    """conftest 的假 splash 再加上 GET 路由。各测试里与 proxy 夹具用的是同一个实例。"""
+    """conftest 的假 splash 再加上 GET/DELETE 路由与 Responses 应答。
+    各测试里与 proxy 夹具用的是同一个实例。"""
     fake = fake_splash
     fake.gets = []
+    fake.stored = {"resp_abc": RESPONSES_JSON}
     base = fake.srv.RequestHandlerClass
 
     class H(base):
-        def do_GET(self):
-            fake.gets.append(self.path)
-            ctype, data = PAGES.get(self.path, ("application/json", b'{"error": "not found"}'))
-            self.send_response(200 if self.path in PAGES else 404)
+        def _send(self, code: int, ctype: str, data: bytes):
+            self.send_response(code)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+
+        def do_GET(self):
+            fake.gets.append(self.path)
+            rid = self.path.removeprefix("/v1/responses/")
+            if self.path in PAGES:
+                self._send(200, *PAGES[self.path])
+            elif rid in fake.stored:
+                self._send(200, "application/json", json.dumps(fake.stored[rid]).encode())
+            else:
+                self._send(404, "application/json", b'{"error": {"message": "not found"}}')
+
+        def do_DELETE(self):
+            rid = self.path.removeprefix("/v1/responses/")
+            if fake.stored.pop(rid, None):
+                self._send(200, "application/json",
+                           json.dumps({"id": rid, "object": "response", "deleted": True}).encode())
+            else:
+                self._send(404, "application/json", b'{"error": {"message": "not found"}}')
+
+        def do_POST(self):
+            if self.path != "/v1/responses":
+                return super().do_POST()
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            fake.requests.append((self.path, body))
+            if not body.get("stream"):
+                self._send(200, "application/json", json.dumps(RESPONSES_JSON).encode())
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            data = RESPONSES_SSE[:300] if fake.mode == "die" else RESPONSES_SSE
+            self.wfile.write(b"%X\r\n%s\r\n" % (len(data), data))
+            if fake.mode == "die":          # 发出一段后直接断开，模拟 splash 崩溃
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_RDWR)
+                return
+            self.wfile.write(b"0\r\n\r\n")
 
     fake.srv.RequestHandlerClass = H
     return fake
@@ -192,3 +280,65 @@ def test_chat_page_when_engine_is_down(serve):
     port = serve(make_backend(dead))
     code, out = request(port, "GET", "/")
     assert code == 503 and "推理引擎不可用" in json.loads(out)["error"]["message"]
+
+
+# ---------- Responses（Codex） ----------
+
+def test_responses_request_is_rewritten():
+    """模型名换成别名、补采样默认值；上限补在 max_output_tokens 上（splash 不认 Responses
+    里的 max_tokens）；思考仍以面板为准，压过 Codex 总会带上的 reasoning.effort。"""
+    cfg = backend.Config()
+    b = proxy.prepare_body({"model": "gpt-5-codex", "input": "hi",
+                            "reasoning": {"effort": "high"}}, cfg, "/v1/responses")
+    assert b["model"] == "axis_model" and b["max_output_tokens"] == cfg.max_tokens
+    assert "max_tokens" not in b and b["min_p"] == cfg.min_p and b["top_k"] == cfg.top_k
+    assert b["chat_template_kwargs"]["enable_thinking"] is False
+
+    b = proxy.prepare_body({"input": "hi", "max_output_tokens": 77}, cfg, "/v1/responses")
+    assert b["max_output_tokens"] == 77
+
+
+def test_responses_stream_passes_through_and_counts(proxy, splash):
+    code, out = request(proxy, "POST", "/v1/responses", {
+        "model": "gpt-5-codex", "stream": True, "instructions": "be brief",
+        "input": [{"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": "hi"}]}]})
+    assert code == 200 and out == RESPONSES_SSE
+    assert splash.requests[-1][0] == "/v1/responses"
+
+    st = json.loads(request(proxy, "GET", "/stats")[1])
+    assert (st["total_in"], st["total_cached"], st["total_out"]) == (100, 90, 5)
+    c = json.loads(request(proxy, "GET", "/contexts")[1])["contexts"][-1]
+    assert (c["input_tokens"], c["cached_tokens"], c["output_tokens"]) == (100, 90, 5)
+    assert c["preview"] == "hi" and c["stop_reason"] == "completed"
+    full = json.loads(request(proxy, "GET", f"/contexts/{c['id']}")[1])
+    assert full["raw_output"] == 'Hello[tool_call Bash] {"command": "ls"}'
+    assert full["system"] == "be brief"
+
+
+def test_responses_nonstream_is_recorded(proxy, splash):
+    code, out = request(proxy, "POST", "/v1/responses", {"input": "hi"})
+    assert code == 200 and json.loads(out)["id"] == "resp_abc"
+    c = json.loads(request(proxy, "GET", "/contexts")[1])["contexts"][-1]
+    assert (c["input_tokens"], c["cached_tokens"], c["preview"]) == (100, 90, "hi")
+    full = json.loads(request(proxy, "GET", f"/contexts/{c['id']}")[1])
+    assert full["raw_output"] == "hmmHello"      # 推理的 summary 与 content 只取一份
+
+
+def test_stored_response_get_and_delete_pass_through(proxy, splash):
+    """Codex 拿 previous_response_id 接着聊；取、删 splash 存下的结果原样透传。"""
+    code, out = request(proxy, "GET", "/v1/responses/resp_abc")
+    assert code == 200 and json.loads(out)["id"] == "resp_abc"
+    code, out = request(proxy, "DELETE", "/v1/responses/resp_abc")
+    assert code == 200 and json.loads(out)["deleted"] is True
+    code, _ = request(proxy, "GET", "/v1/responses/resp_abc")
+    assert code == 404
+
+
+def test_responses_stream_error_is_response_failed(proxy, splash):
+    """Responses 的流里出错要发 response.failed，Codex 认这个事件。"""
+    splash.mode = "die"
+    code, out = request(proxy, "POST", "/v1/responses", {"input": "hi", "stream": True})
+    assert code == 200
+    assert b"event: response.failed" in out and "推理引擎中途断开".encode() in out
+    assert json.loads(request(proxy, "GET", "/stats")[1])["total_requests"] == 0
