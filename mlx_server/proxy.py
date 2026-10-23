@@ -20,12 +20,40 @@ FORWARD = {
 }
 
 
-def prepare_body(body: dict[str, Any], cfg: Config, path: str) -> dict[str, Any]:
+# 纯文本模型收到的图片、文档换成这两句话
+IMAGE_NOTE = "[图片已省略：当前模型不支持图片]"
+DOC_NOTE = "[文档已省略：当前模型不支持 PDF]"
+_IMAGES = ("image", "image_url", "input_image")         # Messages、Chat、Responses 的写法
+_DOCS = ("document", "file", "input_file")
+
+
+def drop_media(items: list[Any], text_type: str) -> int:
+    """把消息列表里的图片与文档就地换成文字占位，连 tool_result、function_call_output
+    里嵌套的一起换，返回换掉的个数。"""
+    n = 0
+    for i, b in enumerate(items):
+        if not isinstance(b, dict):
+            continue
+        t = b.get("type")
+        if t in _IMAGES or t in _DOCS:
+            items[i] = {"type": text_type, "text": IMAGE_NOTE if t in _IMAGES else DOC_NOTE}
+            n += 1
+            continue
+        for k in ("content", "output"):
+            if isinstance(b.get(k), list):
+                n += drop_media(b[k], text_type)
+    return n
+
+
+def prepare_body(body: dict[str, Any], cfg: Config, path: str,
+                 vision: bool = True) -> dict[str, Any]:
     """转发前改写请求体。
 
     - model 统一换成别名：客户端各报各的模型名（Claude Code 的后台任务会用
       haiku），splash 对不认识的名字一律回 404，而本服务同时只加载一个模型，
       没有按名路由的必要
+    - 当前模型不支持图片时（vision 为假），图片与文档换成文字占位：splash 对它们
+      回 400，而客户端每轮都带着整段历史，一张截图会让这个会话之后每轮都失败
     - 客户端没给的采样参数用面板上的设置补上
     - 思考开关以面板为准，除非请求自己在 chat_template_kwargs 里指定了：
       Qwen 模板默认思考，Anthropic 的 thinking 字段又压不过模板开关。
@@ -39,6 +67,11 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str) -> dict[str, Any]
       context_management 的 clear_thinking 指定了怎么清）就不动
     """
     body["model"] = MODEL_ALIAS
+    items = body.get("messages", body.get("input"))
+    if not vision and isinstance(items, list):
+        n = drop_media(items, "input_text" if path == "/v1/responses" else "text")
+        if n:
+            print(f"[请求] 当前模型不支持图片，{n} 个图片/文档已换成文字占位", flush=True)
     if path.endswith("/count_tokens"):
         return body
     for k in ("temperature", "top_p", "top_k"):

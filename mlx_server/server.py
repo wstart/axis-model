@@ -387,7 +387,7 @@ class Handler(BaseHTTPRequestHandler):
     def _proxy(self, path: str, body: dict[str, Any]):
         assert ENGINE
         t0 = time.time()
-        proxy.prepare_body(body, ENGINE.cfg, path)
+        proxy.prepare_body(body, ENGINE.cfg, path, vision=getattr(ENGINE, "vision", True))
         try:
             conn, resp = self._upstream(path, body)
         except BrokenPipeError:

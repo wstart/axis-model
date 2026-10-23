@@ -367,6 +367,72 @@ def test_count_tokens_is_left_alone():
     assert b == {"model": "axis_model", "messages": []}
 
 
+# ---------- 纯文本模型收到图片 ----------
+
+PNG = {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}
+PDF = {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}
+
+
+def _messages_with_media() -> list:
+    """一段带截图、Read 读图的工具结果与 PDF 的 Claude Code 历史。"""
+    return [
+        {"role": "user", "content": [{"type": "text", "text": "看这张图"},
+                                     {"type": "image", "source": PNG}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read",
+                                           "input": {"file_path": "a.png"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+            {"type": "image", "source": PNG}]}]},
+        {"role": "user", "content": [{"type": "document", "source": PDF},
+                                     {"type": "text", "text": "还有这个"}]},
+    ]
+
+
+def test_text_only_model_gets_placeholders_for_media():
+    """splash 对纯文本模型收到的图片回 400，客户端每轮都带着整段历史，一张截图会让
+    这个会话之后每轮都失败。历史消息与 tool_result 里的都要换。"""
+    msgs = _messages_with_media()
+    b = proxy.prepare_body({"messages": msgs}, backend.Config(), "/v1/messages", vision=False)
+    m = b["messages"]
+    assert m[0]["content"][1] == {"type": "text", "text": proxy.IMAGE_NOTE}
+    assert m[2]["content"][0]["content"][0] == {"type": "text", "text": proxy.IMAGE_NOTE}
+    assert m[3]["content"][0] == {"type": "text", "text": proxy.DOC_NOTE}
+    assert m[0]["content"][0]["text"] == "看这张图" and m[1]["content"][0]["name"] == "Read"
+
+    chat = [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
+        {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="},
+        {"type": "file", "file": {"file_data": "data:application/pdf;base64,JVBERi0="}}]}]
+    b = proxy.prepare_body({"messages": chat}, backend.Config(), "/chat/completions", vision=False)
+    assert [p["text"] for p in b["messages"][0]["content"]] == [
+        proxy.IMAGE_NOTE, proxy.IMAGE_NOTE, proxy.DOC_NOTE]
+
+    inp = [{"type": "message", "role": "user", "content": [
+               {"type": "input_text", "text": "hi"},
+               {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo="}]},
+           {"type": "function_call_output", "call_id": "c1", "output": [
+               {"type": "input_file", "file_data": "data:application/pdf;base64,JVBERi0="}]}]
+    b = proxy.prepare_body({"input": inp}, backend.Config(), "/v1/responses", vision=False)
+    assert b["input"][0]["content"][1] == {"type": "input_text", "text": proxy.IMAGE_NOTE}
+    assert b["input"][1]["output"][0] == {"type": "input_text", "text": proxy.DOC_NOTE}
+
+
+def test_vision_model_keeps_media():
+    msgs = _messages_with_media()
+    b = proxy.prepare_body({"messages": msgs}, backend.Config(), "/v1/messages")
+    assert b["messages"] == _messages_with_media()
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens"])
+def test_text_only_backend_forwards_placeholders(serve, fake_splash, path):
+    b = make_backend(fake_splash.port)
+    b.vision = False
+    port = serve(b)
+    code, _ = request(port, "POST", path, {"messages": _messages_with_media()})
+    assert code == 200
+    sent = json.dumps(fake_splash.requests[-1][1], ensure_ascii=False)
+    assert '"image"' not in sent and '"document"' not in sent and proxy.IMAGE_NOTE in sent
+
+
 def test_responses_stream_error_is_response_failed(proxy, splash):
     """Responses 的流里出错要发 response.failed，Codex 认这个事件。"""
     splash.mode = "die"
