@@ -71,6 +71,13 @@ final class LMSController: ObservableObject {
     private var lastStatus = ""
     private var opStart: Date?
     private var refreshing = false
+    private var lmStudioWasRunning = false
+
+    /// LM Studio 没在运行时不调用 lms：lms 会把它以服务方式拉起来，每 3 秒一次的
+    /// 轮询等于让 LM Studio 常驻后台（白占约 290 MB），哪怕用户从没打算用它
+    static var lmStudioRunning: Bool {
+        !NSRunningApplication.runningApplications(withBundleIdentifier: "ai.elementlabs.lmstudio").isEmpty
+    }
 
     // MARK: - 生命周期
 
@@ -87,8 +94,7 @@ final class LMSController: ObservableObject {
         started = true
         totalGB = Double(ProcessInfo.processInfo.physicalMemory) / 1e9
         log.log(.info, "应用启动", detail: "lms: \(Self.lmsPath)")
-        refresh()
-        refreshAvailable()
+        refresh()    // LM Studio 在运行时，首轮刷新会顺带取一次可加载的模型
         // Swift 5.9 严格并发下，闭包内不能再捕获 weak var 送进并发上下文，
         // 先在同步作用域取出强引用再用。
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
@@ -109,11 +115,15 @@ final class LMSController: ObservableObject {
         guard !refreshing else { return }   // 上一轮还没回来（lms 慢）就不再叠一轮
         refreshing = true
         wiredGB = Self.wiredMemoryGB()
+        let lmStudioUp = Self.lmStudioRunning
+        // LM Studio 刚起来（用户自己打开，或点了「启动」）时取一次可加载的模型
+        if lmStudioUp && !lmStudioWasRunning { refreshAvailable() }
+        lmStudioWasRunning = lmStudioUp
 
         Task.detached(priority: .utility) {
-            let status = Self.run(["status"])
-            let ps = Self.run(["ps", "--json"])
-            let info = Self.parse(status: status.output, ps: ps.output)
+            let info = lmStudioUp
+                ? Self.parse(status: Self.run(["status"]).output, ps: Self.run(["ps", "--json"]).output)
+                : Parsed()
             let clients = Self.detectClients()
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -124,7 +134,7 @@ final class LMSController: ObservableObject {
         }
     }
 
-    /// 可加载的模型很少变，不跟着 3 秒轮询跑：启动时取一次，菜单里可手动刷新
+    /// 可加载的模型很少变，不跟着 3 秒轮询跑：LM Studio 起来时取一次，菜单里可手动刷新
     func refreshAvailable() {
         Task.detached(priority: .utility) {
             let models = Self.models(Self.run(["ls", "--json"]).output)
@@ -386,6 +396,9 @@ final class LMSController: ObservableObject {
         p.waitUntilExit()
         guard let out = String(data: data, encoding: .utf8) else { return [] }
 
+        // 本应用每 2 秒轮询一次服务，自己的连接不算客户端：
+        // 否则日志里 97% 都是「客户端接入/断开：QwenToggle」
+        let me = ProcessInfo.processInfo.processIdentifier
         // 聚合：同一进程可能开多条连接
         var agg: [Int32: (name: String, count: Int)] = [:]
         for line in out.split(separator: "\n").dropFirst() {
@@ -397,7 +410,7 @@ final class LMSController: ObservableObject {
             guard dest.contains(":1234") else { continue }
 
             let cols = line.split(separator: " ", omittingEmptySubsequences: true)
-            guard cols.count >= 2, let pid = Int32(cols[1]) else { continue }
+            guard cols.count >= 2, let pid = Int32(cols[1]), pid != me else { continue }
             let name = String(cols[0])
             agg[pid, default: (name, 0)].count += 1
         }
@@ -433,8 +446,10 @@ final class LMSController: ObservableObject {
         let c = command.lowercased()
         let n = name.lowercased()
 
-        if c.contains("/claude/versions/") || c.contains("/claude ")
-            || n == "claude" || c.hasSuffix("/claude") {
+        // 原生安装的 Claude Code，可执行文件名就是版本号（如 2.1.233），命令行以 claude 开头
+        if c.hasPrefix("claude") || c.contains("/claude/versions/") || c.contains("/claude ")
+            || n == "claude" || c.hasSuffix("/claude")
+            || n.range(of: #"^\d+\.\d+\.\d+$"#, options: .regularExpression) != nil {
             if let sid = extract(flag: "--session-id", from: command) {
                 return "Claude Code · " + String(sid.prefix(8))
             }
