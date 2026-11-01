@@ -47,7 +47,8 @@ jget() { printf '%s' "$1" | plutil -extract "$2" raw -o - - 2>/dev/null || true;
 ver_ge() { [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" == "$2" ]]; }
 
 cd "$REPO_DIR"
-[[ -d .git ]] || die "$REPO_DIR 不是 git 仓库，无法更新"
+# git worktree 与子模块里 .git 是个文件而不是目录，应用照样认它是仓库，这里也要认
+[[ -e .git ]] && git rev-parse --git-dir >/dev/null 2>&1 || die "$REPO_DIR 不是 git 仓库，无法更新"
 
 # ---------- 1. 拉取 ----------
 say "检查更新"
