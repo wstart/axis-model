@@ -42,6 +42,9 @@ BINARY = ROOT / "engine" / "splash"
 
 INSTALL_HINT = ("未安装 splash 推理引擎（需要 M3 及以上芯片、macOS 26.4+）："
                 "brew install incoai/tap/splash，或在仓库目录重新运行 ./install.sh")
+# 查本机 splash 不走代理：urllib 默认读系统与环境的代理设置，而代理例外里常常只有
+# localhost 没有 127.0.0.1，探活请求全被送进代理
+_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class SplashError(RuntimeError):
@@ -414,7 +417,7 @@ class Splash:
 
     def _get(self, path: str) -> dict[str, Any] | None:
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=2) as r:
+            with _LOCAL.open(f"http://127.0.0.1:{self.port}{path}", timeout=2) as r:
                 return json.loads(r.read() or b"{}")
         except (OSError, ValueError):
             return None

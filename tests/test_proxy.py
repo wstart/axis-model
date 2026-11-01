@@ -519,6 +519,14 @@ def test_stats_reads_engine_state(proxy, splash):
         assert k in st                                          # 原有键都还在
 
 
+def test_engine_probe_bypasses_proxy(proxy, splash, monkeypatch):
+    """系统或环境里设了 HTTP 代理（Clash 之类）时，查本机 splash 不能走代理：代理例外里
+    常常只有 localhost 没有 127.0.0.1，/status、/ready 全被送进代理，换模型时永远等不到就绪。"""
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    st = json.loads(request(proxy, "GET", "/stats")[1])
+    assert st["context_limit"] == 262144
+
+
 @pytest.mark.parametrize("ready", [True, False])
 def test_stats_without_engine(serve, ready):
     """splash 崩溃或待命时新键为空值，接口照常返回。"""
