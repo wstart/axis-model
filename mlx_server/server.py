@@ -20,6 +20,7 @@ splash 负责推理本身（DFlash2 推测解码、前缀缓存、Anthropic / Op
   GET  /config             当前采样参数
   POST /config             修改采样参数
   GET  /health             存活探测
+  POST /install            在后台跑仓库的 install.sh（见 installer.py）；GET /install 看进度
   其他路径                  网页界面（dsh，见 dsh_backend.py）：页面、/api 与 WebSocket
                            原样转给它
 """
@@ -48,6 +49,7 @@ os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 import backend
 import dsh_backend
 import hub
+import installer
 import proxy
 
 
@@ -101,7 +103,7 @@ LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 RESPONSE_ID = re.compile(r"/v1/responses/[\w-]+")
 # 本服务自己的路径；其余都是网页界面（dsh）的。/v1/ 下没有的路径仍回接口格式的 404
 OWN_PATHS = ("/health", "/models", "/api/v0/models", "/stats", "/models/available",
-             "/config", "/contexts", "/chat/completions")
+             "/config", "/contexts", "/chat/completions", "/install")
 OWN_PREFIXES = ("/v1/", "/hub/", "/contexts/", "/model/")
 # 逐跳的头：只管本服务与对端这一段连接，不转给另一头
 HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te",
@@ -110,6 +112,59 @@ HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "transfer-encodin
 
 def own(path: str) -> bool:
     return path in OWN_PATHS or path.startswith(OWN_PREFIXES)
+
+
+# 网页界面没在运行的说明页上的「重新安装」：点了 POST /install，之后轮询 GET /install 显示
+# 输出。install.sh 中途会重启本服务，这期间请求失败是正常的，接着轮询；装完、网页界面
+# 起来后提示从菜单栏进入（登录令牌只给菜单栏，见 dsh_backend.py）
+INSTALL_PANEL = """
+<p><button id=ib style='font:inherit;padding:4px 14px'>运行 ./install.sh 重新安装</button>
+<span id=is style='margin-left:8px;color:#666'></span></p>
+<pre id=il style='display:none;white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;
+background:rgba(127,127,127,.12);padding:10px;border-radius:6px'></pre>
+<script>
+const ib = document.getElementById('ib'), is = document.getElementById('is'),
+      il = document.getElementById('il');
+async function poll() {
+  try {
+    const st = await (await fetch('/install')).json();
+    il.style.display = 'block';
+    il.textContent = st.log;
+    il.scrollTop = il.scrollHeight;
+    if (!st.running) {
+      const web = (await (await fetch('/health')).json()).web || {};
+      if (web.status === 'running') {
+        is.textContent = '完成：点菜单栏 Axis Model 的「网页」按钮进入';
+        return;
+      }
+      if (web.status !== 'starting') {
+        is.textContent = 'install.sh 已结束，网页界面仍没有运行，原因见下方输出';
+        ib.disabled = false;
+        return;
+      }
+    }
+    is.textContent = '安装中，期间服务会重启一次，约 3–5 分钟…';
+  } catch (e) {
+    is.textContent = '服务重启中…';
+  }
+  setTimeout(poll, 2000);
+}
+ib.onclick = async () => {
+  ib.disabled = true;
+  is.textContent = '启动中…';
+  const r = await fetch('/install', {method: 'POST', body: '{}',
+                                     headers: {'Content-Type': 'application/json'}});
+  const j = await r.json();
+  if (!j.ok && r.status !== 409) {
+    is.textContent = j.error;
+    ib.disabled = false;
+    return;
+  }
+  poll();
+};
+// 别的标签页里已经点过、正在装：接着显示进度
+fetch('/install').then(r => r.json()).then(st => { if (st.running) { ib.disabled = true; poll(); } });
+</script>"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -263,6 +318,8 @@ class Handler(BaseHTTPRequestHandler):
                         "models": backend.discover_models(backend.MODEL_ROOTS)})
         elif path == "/config":
             self._json(ENGINE.cfg.as_dict())
+        elif path == "/install":
+            self._json(installer.status())
         elif path == "/contexts":
             self._json({"contexts": ENGINE.stats.recent_contexts()})
         elif path.startswith("/contexts/"):
@@ -306,6 +363,11 @@ class Handler(BaseHTTPRequestHandler):
             for c in changed:
                 print(f"[配置] {c}", flush=True)
             self._json({"ok": True, "changed": changed, "config": ENGINE.cfg.as_dict()})
+            return
+
+        if path == "/install":
+            r = installer.start()
+            self._json(r, 200 if r["ok"] else 409)
             return
 
         if path == "/hub/download":
@@ -398,12 +460,12 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- 网页界面 --
 
-    def _page(self, code: int, title: str, text: str):
-        """给浏览器看的一页说明（网页界面没起来、要登录时）。"""
+    def _page(self, code: int, title: str, text: str, extra: str = ""):
+        """给浏览器看的一页说明（网页界面没起来、要登录时）。extra 是附在后面的 HTML。"""
         data = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
                 f"<title>{html.escape(title)}</title><body style='font:15px/1.7 -apple-system,"
                 "sans-serif;max-width:36em;margin:12vh auto;padding:0 16px'>"
-                f"<h2>{html.escape(title)}</h2><p>{html.escape(text)}</p>").encode()
+                f"<h2>{html.escape(title)}</h2><p>{html.escape(text)}</p>{extra}").encode()
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -412,10 +474,12 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
-    def _web_down(self, why: str):
+    def _web_down(self, why: str, offer_install: bool = False):
+        """offer_install：重跑 install.sh 能修好的情况（没启用、没装好、起不来），页上给个按钮。"""
         self.close_connection = True        # 请求体（若有）没读
         if "text/html" in (self.headers.get("Accept") or ""):
-            self._page(503, "网页界面没有在运行", why + "。模型接口不受影响。")
+            self._page(503, "网页界面没有在运行", why + "。模型接口不受影响。",
+                       INSTALL_PANEL if offer_install else "")
         else:
             self._json({"error": {"message": f"网页界面没有在运行：{why}",
                                   "type": "overloaded_error"}}, 503)
@@ -424,11 +488,12 @@ class Handler(BaseHTTPRequestHandler):
         """模型接口以外的请求交给网页界面（dsh）。请求原样转过去，Host 也不改：dsh 按它
         校验来源、给 Cookie 记归属；响应边收边回。WebSocket 升级后两头直接对接字节。"""
         if WEB is None:
-            self._web_down("服务启动时没有启用网页界面，在仓库目录重新运行 ./install.sh 即可")
+            self._web_down("服务启动时没有启用网页界面，重新运行一次 ./install.sh 即可",
+                           offer_install=True)
             return
         if WEB.state != "running":
             self._web_down(WEB.error or {"starting": "正在启动，几秒后刷新本页"}.get(
-                WEB.state, "已停止"))
+                WEB.state, "已停止"), offer_install=WEB.state in ("missing", "failed"))
             return
         if (self.headers.get("Upgrade") or "").lower() == "websocket":
             self._web_tunnel()

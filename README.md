@@ -202,6 +202,9 @@ claude
 - **进程**：服务把 dsh 当子进程起在 :1236（对外端口 +2），模型接口以外的路径（页面、
   `/api`、WebSocket）原样转给它。dsh 崩溃会自动重启（10 分钟内启动 3 次都失败就不再重启），起不来时
   模型接口照常可用，菜单栏「网页」格子下写「未运行」，原因在 `/health` 的 `web` 与日志里
+- **重新安装**：网页界面没启用（服务配置是旧版）、没装好或反复起不来时，浏览器里那页
+  说明下面有「运行 ./install.sh 重新安装」按钮，点了就在后台跑 install.sh 并显示输出，
+  不用开终端。install.sh 另开会话运行，中途重启服务也不会被一起停掉
 - **配置**：第一次启动时用 dsh 的 web 模板新建 profile `axis`，写入本机模型并设为默认。
   dsh「设置 → 模型」里的修改也存在这份 `cordis.patch.yml` 里，Axis 之后不再覆盖；
   想恢复默认就删掉 `home/profiles/axis`，下次启动重建
@@ -212,6 +215,7 @@ claude
 ```
 server.log        服务日志（splash 与 dsh 的输出也在里面，分别带 [splash]、[dsh] 前缀）
 update.log        应用内「更新」的输出；build.log 是编译菜单栏应用的输出
+install.log       网页上点「重新安装」时 install.sh 的输出（只留最近一次）
 app.log           菜单栏应用自己的日志
 contexts/         请求上下文（每次请求一份 JSON，最多留 200 份）
 dsh-sessions/     网页界面的对话记录（dsh 的会话文件）
@@ -284,6 +288,8 @@ GET|POST /config           采样参数
 GET  /models/available     可切换模型；POST /model/switch 切换（失败时回到原来的模型）
 POST /model/inspect        检查任意目录能否由 splash 加载（含模型家族）
 POST /hub/resolve          解析粘贴的链接/仓库名，返回体积等信息；GGUF 仓库另给 variants（各版本）
+POST /install              在后台跑仓库的 install.sh（网页上的「重新安装」按钮），GET /install
+                           看是否在跑与最近 40 行输出
 POST /hub/download         下载；GGUF 仓库用 variant 选版本，落到 <模型根目录>/<仓库名>-<版本名>/；
                            /hub/status 查进度；/hub/stop 停止
 其他路径                    网页界面（dsh）：页面、/api、WebSocket 原样转给它；/v1/ 下的
@@ -311,6 +317,8 @@ Claude Code、dsh 等客户端不带 Origin，不受影响；用 curl 发 POST �
 - 登录令牌只写进仅本用户可读（0600）的 `~/Library/Application Support/AxisModel/dsh-login-<端口>.url`，
   不经 HTTP 发给任何人：本机其他账户也连得上 :1234，不能让它们拿到令牌；
   令牌也不进日志
+- 「重新安装」（POST /install）和切换模型一样受上面三条保护，外站网页触发不了；本机
+  其他账户能触发一次重装（等于重启服务），但改不了跑的内容：脚本是仓库里的 install.sh
 
 ## 已知限制
 
