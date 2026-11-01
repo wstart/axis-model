@@ -1,5 +1,8 @@
 # dsh (DeepSeek Harness) 接入本地模型
 
+Axis 已自带一份 dsh 作网页界面（浏览器打开 `http://127.0.0.1:1234`，见主 README
+「网页界面」），不用另装。本文讲的是自己另装一份 dsh（命令行、headless、tui）接本机模型。
+
 ## 安装
 
 ```bash

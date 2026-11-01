@@ -610,6 +610,22 @@ final class MLXServerController: ObservableObject {
         }
     }
 
+    // MARK: - 网页界面
+
+    /// 用默认浏览器打开网页界面（dsh）。登录网址带着本次启动的令牌，浏览器拿它换一个 30 天
+    /// 有效的 Cookie；网页界面没在运行时没有这个文件，就打开首页，由服务说明原因。
+    func openWeb() {
+        let saved = (try? String(contentsOfFile: Target.webLoginFile, encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // 只认指向本服务的网址
+        let link = saved.hasPrefix(ServerAPI.base + "/") ? saved : ServerAPI.base + "/"
+        guard let url = URL(string: link) else { return }
+        NSWorkspace.shared.open(url)
+        if link != saved {
+            log.log(.warn, "网页界面没有在运行", detail: health.webError.isEmpty ? nil : health.webError)
+        }
+    }
+
     // MARK: - 参数
 
     func apply(_ new: SamplingConfig) {

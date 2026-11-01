@@ -42,11 +42,9 @@ final class LogStore: ObservableObject {
 
     private let maxEntries = 800
     private let fileURL: URL? = {
-        let dir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("Logs", isDirectory: true)
-        guard let dir else { return nil }
+        let dir = URL(fileURLWithPath: Target.logDir, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("QwenToggle.log")
+        return dir.appendingPathComponent("app.log")
     }()
 
     private static let stamp: DateFormatter = {

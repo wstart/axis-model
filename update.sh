@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Axis Model 更新：拉取 main → 检查推理引擎 splash → 重编译应用 → 重启服务 → 重启应用。
+# Axis Model 更新：拉取 main → 检查推理引擎 splash 与网页界面 dsh → 重编译应用 → 重启服务 → 重启应用。
 # 菜单栏应用的「更新」按钮跑的就是这个脚本；手工 ./update.sh 效果相同。
 set -euo pipefail
 
@@ -25,7 +25,7 @@ APP_DEST="${AXIS_APP_DEST:-/Applications}"
 PLIST_LABEL="com.local.mlxserver"
 PLIST_PATH="$HOME/Library/LaunchAgents/$PLIST_LABEL.plist"
 PORT="$(defaults read local.axismodel port 2>/dev/null || echo 1234)"
-LOG_DIR="$HOME/Library/Logs/AxisModel"
+LOG_DIR="$HOME/.axis_log"
 mkdir -p "$LOG_DIR"
 
 BOLD='\033[1m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; DIM='\033[2m'; NC='\033[0m'
@@ -104,13 +104,24 @@ if [[ -z "$SPLASH_VER" ]] || ! ver_ge "$SPLASH_VER" "$SPLASH_MIN"; then
 fi
 ok "splash ${SPLASH_VER}"
 
-# ---------- 3. 重编译应用 ----------
+# ---------- 3. 网页界面 ----------
+say "检查网页界面 dsh"
+if [[ -f "$PLIST_PATH" ]] && ! grep -q -- '--dsh' "$PLIST_PATH"; then
+    # 服务配置还是加网页界面之前的（日志也还在 ~/Library/Logs）：交给 install.sh，
+    # 它装 dsh、搬日志、重写服务配置，并重编译、重启服务与应用
+    dim "服务配置是旧版，改由 install.sh 重新配置"
+    exec bash "$REPO_DIR/install.sh"
+fi
+"$REPO_DIR/install-dsh.sh" \
+    || warn "网页界面 dsh 没装上（模型接口不受影响），网络恢复后再更新一次"
+
+# ---------- 4. 重编译应用 ----------
 say "重编译菜单栏应用"
 ( cd QwenToggle && ./build.sh "$APP_DEST" >"$LOG_DIR/build.log" 2>&1 ) \
     || die "编译失败，见 $LOG_DIR/build.log"
 ok "$APP_DEST/$APP_NAME.app"
 
-# ---------- 4. 重启服务与应用 ----------
+# ---------- 5. 重启服务与应用 ----------
 say "重启"
 # 先退应用再重启服务：否则旧应用会先弹一条「连接中断」，紧接着又被杀掉
 pkill -f "^$APP_DEST/$APP_NAME.app/Contents/MacOS/" 2>/dev/null || true

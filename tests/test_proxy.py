@@ -1,4 +1,4 @@
-"""转发层第二轮的行为测试：访问限制、网页聊天、Responses、思考保留、纯文本模型的
+"""转发层第二轮的行为测试：访问限制、同源页面、Responses、思考保留、纯文本模型的
 图片、统计与上下文、工具段预热。后端是 conftest 里的假 splash。"""
 
 from __future__ import annotations
@@ -15,14 +15,6 @@ import pytest
 import backend
 import proxy
 from conftest import MESSAGES_JSON, MESSAGES_SSE, make_backend, request
-
-# 假 splash 额外应答的 GET：网页聊天页及其引用的资源
-PAGES = {
-    "/": ("text/html; charset=utf-8", b"<!doctype html><title>Splash</title>"),
-    "/favicon.ico": ("image/svg+xml", b"<svg/>"),
-    "/chat-assets/markdown-it-15.0.2.min.js": ("text/javascript; charset=utf-8", b"var md;"),
-    "/chat-assets/github-11.12.0.min.css": ("text/css; charset=utf-8", b".hljs{}"),
-}
 
 # Responses 的应答，形状照 splash 1.4 的 api_shapes.py / server.py：
 # input_tokens 含命中缓存的部分；推理项的 summary 与 content 是同一段文字
@@ -85,7 +77,7 @@ STATUS = {
 
 @pytest.fixture
 def splash(fake_splash):
-    """conftest 的假 splash 再加上 GET/DELETE 路由（聊天页、/status、已存的 Responses）、
+    """conftest 的假 splash 再加上 GET/DELETE 路由（/status、已存的 Responses）、
     Responses 应答，以及几种 mode：paced 时流式 Messages 先发 message_start，0.3 秒后才出
     正文，再过 0.2 秒结束，用来量首字与解码耗时；warmfail 时预热请求（max_tokens 为 1）
     回 503；warmhold 时预热请求等 fake.hold 置位才应答。各测试里与 proxy 夹具用的是
@@ -108,9 +100,7 @@ def splash(fake_splash):
         def do_GET(self):
             fake.gets.append(self.path)
             rid = self.path.removeprefix("/v1/responses/")
-            if self.path in PAGES:
-                self._send(200, *PAGES[self.path])
-            elif self.path == "/status":
+            if self.path == "/status":
                 self._send(200, "application/json", json.dumps(fake.status).encode())
             elif rid in fake.stored:
                 self._send(200, "application/json", json.dumps(fake.stored[rid]).encode())
@@ -248,7 +238,7 @@ def test_cross_site_page_cannot_change_settings(proxy, origin):
 
 
 def test_own_page_origin_is_accepted(proxy):
-    """网页聊天并入本服务后与接口同源，它发的 POST 带的是本服务自己的 Origin。"""
+    """网页界面经本服务提供，与接口同源，它发的 POST 带的是本服务自己的 Origin。"""
     for origin in (f"http://127.0.0.1:{proxy}", f"http://localhost:{proxy}"):
         code, _ = call(proxy, "POST", "/config", {"top_k": 20}, headers={"Origin": origin})
         assert code == 200
@@ -284,24 +274,15 @@ def test_connection_stays_usable_after_refusal(proxy):
     c.close()
 
 
-# ---------- 网页聊天并入 ----------
+# ---------- 同源页面 ----------
 
-def test_chat_page_and_assets_pass_through(proxy, splash):
-    """页面、图标与静态资源原样取自 splash，Content-Type 照搬，浏览器才认得 css/js。"""
-    for path, (ctype, data) in PAGES.items():
-        c = http.client.HTTPConnection("127.0.0.1", proxy, timeout=10)
-        c.request("GET", path)
-        r = c.getresponse()
-        assert (r.status, r.getheader("Content-Type"), r.read()) == (200, ctype, data)
-        c.close()
-
-
-@pytest.mark.parametrize("path", ["/chat-assets/../status", "/chat-assets/%2e%2e%2fstatus",
-                                  "/chat-assets/", "/index.html"])
-def test_only_chat_page_paths_pass_through(proxy, splash, path):
-    """splash 会把 ../ 与 %2e%2e 规范化，透传任意路径就等于把它的其他接口也暴露出去。"""
+@pytest.mark.parametrize("path", ["/", "/status", "/ready", "/chat-assets/x.js",
+                                  "/chat-assets/../status", "/index.html"])
+def test_splash_endpoints_are_not_exposed(proxy, splash, path):
+    """模型接口以外的路径都归网页界面（这里没有启用，回 503），一个也不转给 splash：
+    它的 /status 等管理接口不对外，自带的网页聊天也已由网页界面取代。"""
     code, _ = request(proxy, "GET", path)
-    assert code == 404 and not splash.gets
+    assert code == 503 and not splash.gets
 
 
 def test_web_chat_goes_through_proxy(proxy, splash):
@@ -319,7 +300,7 @@ def test_web_chat_goes_through_proxy(proxy, splash):
 
 
 def test_models_report_input_modalities(serve, fake_splash):
-    """网页聊天读 /v1/models 的 input_modalities 决定给不给上传图片。"""
+    """客户端读 /v1/models 的 input_modalities 决定给不给上传图片。"""
     b = make_backend(fake_splash.port)
     b.vision = True
     port = serve(b)
@@ -328,15 +309,6 @@ def test_models_report_input_modalities(serve, fake_splash):
     b.vision = False
     first = json.loads(request(port, "GET", "/v1/models")[1])["data"][0]
     assert first["input_modalities"] == ["text"] and first["vision"] is False
-
-
-def test_chat_page_when_engine_is_down(serve):
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        dead = s.getsockname()[1]
-    port = serve(make_backend(dead))
-    code, out = request(port, "GET", "/")
-    assert code == 503 and "推理引擎不可用" in json.loads(out)["error"]["message"]
 
 
 # ---------- Responses（Codex） ----------

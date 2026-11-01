@@ -12,6 +12,12 @@ enum Target {
         let p = UserDefaults.standard.integer(forKey: "port")
         return p > 0 ? p : 1234
     }()
-    static let contextDir = "\(NSHomeDirectory())/Library/Logs/AxisModel/contexts"
+    /// 日志与记录：服务与本应用的日志、请求上下文、网页界面的对话记录
+    static let logDir = "\(NSHomeDirectory())/.axis_log"
+    static let contextDir = "\(logDir)/contexts"
     static let cacheDir = "\(NSHomeDirectory())/Library/Caches/AxisModel/prompt-cache"
+    /// 网页界面（dsh）的登录网址，带着本次启动的令牌。服务写入，只有本用户可读
+    static var webLoginFile: String {
+        "\(NSHomeDirectory())/Library/Application Support/AxisModel/dsh-login-\(port).url"
+    }
 }

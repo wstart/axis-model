@@ -11,6 +11,10 @@ PORT="${AXIS_PORT:-1234}"
 APP_NAME="Axis Model"
 APP_ID="local.axismodel"
 APP_DEST="${AXIS_APP_DEST:-/Applications}"
+# 日志与记录（服务日志、请求上下文、dsh 对话记录）都放这里
+LOG_DIR="$HOME/.axis_log"
+# 网页界面 dsh 的私有安装（install-dsh.sh 装的 Node 与 dsh，以及 dsh 自己的配置）
+DSH_DIR="$HOME/Library/Application Support/AxisModel/dsh"
 
 say()  { printf "${BOLD}▸ %s${NC}\n" "$1"; }
 ok()   { printf "  ${GREEN}✓${NC} %s\n" "$1"; }
@@ -101,6 +105,10 @@ else
         warn "未装 aria2，模型下载会慢；建议 brew install aria2"
     fi
 fi
+
+# 网页界面：自带固定版本的 Node 与 dsh，不依赖、也不改动机器上原有的
+"$REPO_DIR/install-dsh.sh" "$DSH_DIR" \
+    || warn "网页界面 dsh 没装上（模型接口不受影响），网络恢复后重新运行 ./install.sh"
 
 mkdir -p "$MODEL_ROOT"
 
@@ -203,7 +211,7 @@ defaults write "$APP_ID" port -int "$PORT"
 say "配置推理服务"
 
 mkdir -p "$HOME/Library/LaunchAgents" \
-         "$HOME/Library/Logs/AxisModel/contexts" \
+         "$LOG_DIR/contexts" \
          "$HOME/Library/Caches/AxisModel/prompt-cache"
 
 OLD_PID="$(launchctl list 2>/dev/null | awk -v l="$PLIST_LABEL" '$3 == l && $1 ~ /^[0-9]+$/ {print $1}' || true)"
@@ -212,6 +220,30 @@ launchctl unload "$PLIST_PATH" 2>/dev/null || true
 # 端口、/health 还会应答，下面的就绪检查会把它当成新服务
 if [[ -n "$OLD_PID" ]]; then
     for i in $(seq 1 60); do kill -0 "$OLD_PID" 2>/dev/null || break; sleep 1; done
+fi
+
+# 旧版的日志与请求记录在 ~/Library/Logs 下，搬到 $LOG_DIR。用 mv：更新时调用本脚本的
+# update.sh 还开着旧的 update.log，搬走后它接着写到新位置。重名的（旧服务在本脚本跑过
+# 之后又写出来的）改名为 old-*，不覆盖
+move_log() {
+    local dest="$LOG_DIR/$2"
+    [[ -e "$dest" ]] && dest="$LOG_DIR/old-$2"
+    mv "$1" "$dest"
+}
+OLD_LOG="$HOME/Library/Logs/AxisModel"
+if [[ -d "$OLD_LOG" ]]; then
+    for f in "$OLD_LOG"/*; do
+        if [[ -d "$f" && "$(basename "$f")" == contexts ]]; then
+            find "$f" -maxdepth 1 -name 'req-*.json' -exec mv -n {} "$LOG_DIR/contexts/" \;
+        elif [[ -e "$f" ]]; then
+            move_log "$f" "$(basename "$f")"
+        fi
+    done
+    rm -rf "$OLD_LOG"
+    ok "日志与请求记录已从 ~/Library/Logs/AxisModel 搬到 ~/.axis_log"
+fi
+if [[ -f "$HOME/Library/Logs/QwenToggle.log" ]]; then
+    move_log "$HOME/Library/Logs/QwenToggle.log" app.log     # 菜单栏应用自己的日志
 fi
 
 # 旧版（mlx-lm）的前缀缓存 slot-*.safetensors 还留在缓存目录里：splash 只管自己那些
@@ -241,9 +273,12 @@ cat > "$PLIST_PATH" <<PLIST
         <string>--model</string><string>$MODEL_PATH</string>
         <string>--model-id</string><string>local</string>
         <string>--port</string><string>$PORT</string>
-        <string>--context-dir</string><string>$HOME/Library/Logs/AxisModel/contexts</string>
+        <string>--context-dir</string><string>$LOG_DIR/contexts</string>
         <string>--cache-dir</string><string>$HOME/Library/Caches/AxisModel/prompt-cache</string>
         <string>--model-root</string><string>$MODEL_ROOT</string>
+        <!-- 网页界面：浏览器打开 :$PORT 就是 dsh，dsh 监听 :$((PORT + 2)) -->
+        <string>--dsh</string><string>$DSH_DIR</string>
+        <string>--dsh-sessions</string><string>$LOG_DIR/dsh-sessions</string>
     </array>
     <key>WorkingDirectory</key><string>$REPO_DIR/mlx_server</string>
     <key>RunAtLoad</key><true/>
@@ -251,8 +286,8 @@ cat > "$PLIST_PATH" <<PLIST
     <key>ThrottleInterval</key><integer>15</integer>
     <!-- 退出时 splash 要把前缀缓存写盘、释放几十 GB 内存，给足时间 -->
     <key>ExitTimeOut</key><integer>300</integer>
-    <key>StandardOutPath</key><string>$HOME/Library/Logs/AxisModel/server.log</string>
-    <key>StandardErrorPath</key><string>$HOME/Library/Logs/AxisModel/server.log</string>
+    <key>StandardOutPath</key><string>$LOG_DIR/server.log</string>
+    <key>StandardErrorPath</key><string>$LOG_DIR/server.log</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
@@ -297,7 +332,14 @@ case "$STATUS" in
         ok "服务已就绪（待命中）→ http://127.0.0.1:$PORT"
         warn "${ERR:-还没有模型，在菜单栏「模型库」下载一个即可开始用}" ;;
     *)
-        warn "10 分钟内没有就绪${STATUS:+（状态 ${STATUS}）}，看日志：tail -f ~/Library/Logs/AxisModel/server.log" ;;
+        warn "10 分钟内没有就绪${STATUS:+（状态 ${STATUS}）}，看日志：tail -f ~/.axis_log/server.log" ;;
+esac
+# 网页界面几秒就起来，和模型加载并行；这时多半已经好了
+WEB="$(jget "$(curl -s --max-time 3 "http://127.0.0.1:$PORT/health" 2>/dev/null || true)" web.status)"
+case "$WEB" in
+    running)  ok "网页界面就绪 → 菜单栏「网页」按钮（首次会带着登录令牌打开）" ;;
+    starting) dim "网页界面启动中，稍后点菜单栏「网页」按钮打开" ;;
+    *)        warn "网页界面没有运行${WEB:+（状态 ${WEB}）}，原因见 ~/.axis_log/server.log 里的 [dsh] 行" ;;
 esac
 
 open "$APP_DEST/$APP_NAME.app" 2>/dev/null && ok "菜单栏应用已启动"
@@ -316,9 +358,12 @@ $(printf "${GREEN}${BOLD}安装完成${NC}")
 
   模型名固定为 axis_model，之后在菜单栏换任何模型都不用改这三行。
 
+  网页界面（DeepSeek Harness）：点菜单栏的「网页」按钮，或浏览器打开
+  http://127.0.0.1:${PORT}（每个浏览器第一次要从菜单栏按钮进入，带登录令牌）。
+
   $(printf "${DIM}菜单栏图标：绿=运行中 · 橙=启动中 · 黄=待命(无模型) · 灰=已停止${NC}")
   $(printf "${DIM}点开可切模型、看速度与缓存、粘贴链接下载新模型；启停时会有系统通知${NC}")
-  $(printf "${DIM}日志：tail -f ~/Library/Logs/AxisModel/server.log${NC}")
+  $(printf "${DIM}日志与记录：~/.axis_log（tail -f ~/.axis_log/server.log）${NC}")
   $(printf "${DIM}卸载：./uninstall.sh${NC}")
 
   没有模型时服务处于待命（图标黄色），先去「模型库」下载一个或「从目录加载」。

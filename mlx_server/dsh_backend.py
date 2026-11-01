@@ -1,0 +1,230 @@
+"""网页界面：Axis 自带的一份 dsh（DeepSeek Harness，github.com/deepseek-ai/deepseek-harness）。
+
+dsh 是 DeepSeek 的智能体框架，自带浏览器界面。这里把它的 web profile 当子进程起在本机
+回环的对外端口 +2 上；本服务把模型接口以外的请求（页面、/api、WebSocket）原样转给它，
+浏览器打开 :1234 就是 dsh，dsh 再经 :1234 调本机模型。
+
+  - 私有安装：install-dsh.sh 把固定版本的 Node 与 dsh 装进 runtime 目录，DSH_HOME 也在
+    里面，与机器上原有的 dsh、~/.dsh 互不相干
+  - 登录：dsh 每次启动生成新令牌，带在它打印的网址里；浏览器用它换一个 30 天有效、dsh
+    重启后仍认的 Cookie。令牌只写进仅本用户可读的文件，由菜单栏带着它打开网页，不经 HTTP
+    给出：本机其他账户也连得上 :1234，而 dsh 能在这台机器上执行命令
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Any
+
+PROFILE = "axis"
+# 每次启动 dsh 时重写的覆盖层，排在 profile 自己的配置之后
+OVERLAY = "axis.patch.yml"
+# 多久没打印就绪网址算启动失败；RESTART_WINDOW 秒内最多自动重启 RESTART_LIMIT 次
+START_TIMEOUT = 120
+RESTART_WINDOW, RESTART_LIMIT = 600, 3
+WATCH_INTERVAL = 5
+INSTALL_HINT = "网页界面（dsh）没有装好：在仓库目录重新运行 ./install.sh"
+
+# 新建 profile 时写进它的 cordis.patch.yml。dsh「设置 → 模型」里的修改也存在这份文件里，
+# 所以只在新建时写，之后不覆盖
+PROFILE_PATCH = """\
+# Axis Model 新建本 profile 时写入：经 Axis 服务调本机模型，设为新会话的默认模型。
+# dsh「设置 → 模型」里的修改也存在这里。删掉整个 profile 目录，Axis 下次启动时按默认重建。
+- id: llm-pi-ai
+  config:
+    providers:
+      axis:
+        displayName: Axis 本地模型
+        api: anthropic-messages
+        baseURL: http://127.0.0.1:{port}
+        # Axis 服务不校验凭据，但适配器要求有值：Axis 启动 dsh 时把这个变量设成 local
+        apiKeyEnv: AXIS_API_KEY
+        models:
+          - id: axis_model
+            name: Axis 本地模型
+            contextWindow: 262144
+            maxTokens: 32768
+            # 当前模型不能看图时，Axis 服务把图片换成文字占位，不会报错
+            input: [text, image]
+- id: agent-default-model
+  config:
+    provider: axis
+    model: axis_model
+"""
+
+
+class DshError(RuntimeError):
+    """profile 建不起来等，消息直接给用户看。"""
+
+
+class Dsh:
+    """dsh web 子进程。run() 在后台线程里起它并看着：起来要几秒，不该拖住模型接口。
+
+    状态 state：stopped / missing（没装）/ starting / running / failed（error 说明原因）。
+    子进程和本服务同属一个进程组，launchd 停服务时一起清掉。
+    """
+
+    def __init__(self, runtime: Path, port: int, public_port: int,
+                 sessions: Path | None, login_file: Path):
+        self.node = runtime / "node" / "bin" / "node"
+        self.script = runtime / "pkg" / "lib" / "node_modules" / "@deepseek-ai" / "dsh" / "lib" / "bin.js"
+        self.home = runtime / "home"                # DSH_HOME
+        self.port = port                            # dsh 自己监听的端口
+        self.public_port = public_port              # 浏览器实际访问的本服务端口
+        self.sessions = sessions                    # 对话记录目录，None 时用 DSH_HOME 下的默认位置
+        self.login_file = login_file
+        self.proc: subprocess.Popen | None = None
+        self.state = "stopped"
+        self.error = ""
+        self._since = 0.0
+        self._starts: list[float] = []
+        self._tail: deque[str] = deque(maxlen=20)
+
+    def installed(self) -> bool:
+        return self.node.exists() and self.script.exists()
+
+    def status(self) -> dict[str, Any]:
+        return {"status": self.state, "error": self.error,
+                "url": f"http://127.0.0.1:{self.public_port}/"}
+
+    def _env(self) -> dict[str, str]:
+        return dict(os.environ, DSH_HOME=str(self.home), AXIS_API_KEY="local",
+                    # 本机私用：不向 DeepSeek 回传遥测（dsh 默认在用户提交反馈时回传）
+                    DSH_TELEMETRY_DISABLED="1",
+                    PATH=f"{self.node.parent}{os.pathsep}{os.environ.get('PATH', '')}")
+
+    def _prepare(self) -> list[str]:
+        """建好 profile、写好覆盖层，返回启动命令。"""
+        self.home.mkdir(parents=True, exist_ok=True)
+        prof = self.home / "profiles" / PROFILE
+        if not (prof / "package.json").exists():
+            # 用 dsh 自带的 web 模板建，模板的文件组成随 dsh 版本走
+            r = subprocess.run([str(self.node), str(self.script), "--profile", PROFILE,
+                                "--from-default-profile", "web", "--dump-config"],
+                               env=self._env(), cwd=str(self.home), stdin=subprocess.DEVNULL,
+                               capture_output=True, text=True, timeout=START_TIMEOUT)
+            if r.returncode or not (prof / "package.json").exists():
+                raise DshError(f"新建 dsh profile 失败：{(r.stderr or r.stdout).strip()[-300:]}")
+            (prof / "cordis.patch.yml").write_text(PROFILE_PATCH.format(port=self.public_port))
+            print(f"[dsh] 新建 profile {PROFILE}，默认模型设为本机模型", flush=True)
+        cmd = [str(self.node), str(self.script), "--profile", PROFILE]
+        if self.sessions:
+            self.sessions.mkdir(parents=True, exist_ok=True)
+            (self.home / OVERLAY).write_text(
+                "# Axis Model 每次启动 dsh 时重写，手改会被覆盖\n"
+                "- id: session-persistence-jsonl\n  config:\n"
+                f"    root: {json.dumps(str(self.sessions), ensure_ascii=False)}\n")
+            cmd += ["--patch", str(self.home / OVERLAY)]
+        return cmd + [
+            "--no-open", "--host", "127.0.0.1", "--port", str(self.port),
+            # 浏览器经本服务访问：打印的登录网址指向本服务，来源校验认本服务的端口
+            "--public-url", f"http://127.0.0.1:{self.public_port}/",
+            "--trusted-host", f"127.0.0.1:{self.public_port}",
+            "--trusted-host", f"localhost:{self.public_port}"]
+
+    def start(self):
+        """起子进程，不等就绪：打印出登录网址时 _pump 把状态置为 running。"""
+        self.stop()
+        if not self.installed():
+            self.state, self.error = "missing", INSTALL_HINT
+            return
+        self.state, self.error, self._since = "starting", "", time.time()
+        self._starts.append(self._since)
+        try:
+            cmd = self._prepare()
+            self._tail.clear()
+            # 工作目录给家目录：新会话默认在这里，而不是本服务的代码目录
+            self.proc = subprocess.Popen(cmd, env=self._env(), cwd=str(Path.home()),
+                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, text=True)
+        except (DshError, OSError, subprocess.SubprocessError) as e:
+            self.state, self.error = "failed", str(e)
+            print(f"[dsh] 启动失败：{e}", flush=True)
+            return
+        threading.Thread(target=self._pump, args=(self.proc,), daemon=True).start()
+
+    def _pump(self, proc: subprocess.Popen):
+        """dsh 的输出并进本服务的日志。登录网址那一行带着令牌，不进日志。"""
+        assert proc.stdout
+        for line in proc.stdout:
+            line = line.rstrip()
+            if line.startswith("dsh web: "):
+                if proc is self.proc:
+                    self._login(line.removeprefix("dsh web: ").strip())
+                    print(f"[dsh] 网页界面就绪 http://127.0.0.1:{self.public_port}/"
+                          f"（登录网址只写在 {self.login_file}）", flush=True)
+            elif line:
+                self._tail.append(line)
+                print(f"[dsh] {line}", flush=True)
+
+    def _login(self, url: str):
+        """登录网址写进仅本用户可读的文件，菜单栏从这里取。"""
+        try:
+            self.login_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.login_file.with_name(self.login_file.name + ".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(url + "\n")
+            os.chmod(tmp, 0o600)        # 上次残留的临时文件可能是别的权限
+            tmp.replace(self.login_file)
+        except OSError as e:
+            print(f"[dsh] 没能写下登录网址：{e}", flush=True)
+        self.state, self.error = "running", ""
+
+    def stop(self, timeout: float = 10):
+        p, self.proc = self.proc, None
+        self.login_file.unlink(missing_ok=True)     # 进程一停，令牌就作废了
+        if self.state != "missing":
+            self.state = "stopped"
+        if p is None or p.poll() is not None:
+            return
+        p.send_signal(signal.SIGTERM)
+        try:
+            p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+
+    def _why(self) -> str:
+        errors = [line for line in self._tail if "error" in line.lower()]
+        return " | ".join(errors or self._tail) or "没有输出"
+
+    def check(self):
+        """看门狗的一次检查：进程退出或启动超时就重启，短时间内反复失败就不再重启。"""
+        p = self.proc
+        if self.state not in ("starting", "running") or p is None:
+            return
+        if p.poll() is None:
+            if self.state == "running" or time.time() - self._since < START_TIMEOUT:
+                return
+            why = f"{START_TIMEOUT} 秒内没有就绪：{self._why()}"
+        else:
+            why = f"进程已退出（退出码 {p.returncode}）：{self._why()}"
+        now = time.time()
+        self._starts = [t for t in self._starts if now - t < RESTART_WINDOW]
+        if len(self._starts) >= RESTART_LIMIT:
+            self.stop()
+            self.state = "failed"
+            self.error = (f"网页界面 {RESTART_WINDOW // 60} 分钟内启动了 {RESTART_LIMIT} 次仍然失败，"
+                          f"已停止自动重启（模型接口不受影响）。最近一次：{why}")
+            print(f"[dsh] {self.error}", flush=True)
+            return
+        print(f"[dsh] {why}，重启", flush=True)
+        self.start()
+
+    def run(self):
+        """后台线程入口：起 dsh 并一直看着它。"""
+        self.start()
+        while True:
+            time.sleep(WATCH_INTERVAL)
+            try:
+                self.check()
+            except Exception as e:  # noqa: BLE001  看门狗线程自己不能因意外退出
+                print(f"[dsh] 检查出错：{e}", flush=True)

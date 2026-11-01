@@ -13,7 +13,6 @@ splash 负责推理本身（DFlash2 推测解码、前缀缓存、Anthropic / Op
   POST /chat/completions   OpenAI/DeepSeek 协议（dsh 用），转发给 splash
   POST /v1/responses       OpenAI Responses 协议（Codex 用），转发给 splash；
                            GET/DELETE /v1/responses/<id> 取、删 splash 存下的结果
-  GET  /                   网页聊天（splash 自带的页面，对话经本服务转发）
   GET  /v1/models          模型列表
   GET  /stats              TPM / RPM / 缓存命中率 / 内存
   GET  /contexts           最近请求摘要
@@ -21,11 +20,14 @@ splash 负责推理本身（DFlash2 推测解码、前缀缓存、Anthropic / Op
   GET  /config             当前采样参数
   POST /config             修改采样参数
   GET  /health             存活探测
+  其他路径                  网页界面（dsh，见 dsh_backend.py）：页面、/api 与 WebSocket
+                           原样转给它
 """
 
 from __future__ import annotations
 
 import argparse
+import html
 import http.client
 import json
 import os
@@ -44,6 +46,7 @@ from typing import Any
 os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
 
 import backend
+import dsh_backend
 import hub
 import proxy
 
@@ -91,14 +94,22 @@ def engine_stats(st: dict[str, Any] | None) -> dict[str, Any]:
 # ---------------- HTTP ----------------
 
 ENGINE: backend.Backend | None = None
+WEB: dsh_backend.Dsh | None = None
 # 只服务本机：Host 必须是这几个名字之一（端口为本服务端口或省略）
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
-# splash 自带的网页聊天：页面与它引用的图标、静态资源原样取自 splash。
-# 资源名只认单段文件名，免得 ../ 之类的写法借道读到 splash 的其他接口
-CHAT_PAGE = ("/", "/favicon.ico")
-CHAT_ASSET = re.compile(r"/chat-assets/\w[\w.-]*")
 # splash 存下的 Responses 结果（previous_response_id 接着用的那些）
 RESPONSE_ID = re.compile(r"/v1/responses/[\w-]+")
+# 本服务自己的路径；其余都是网页界面（dsh）的。/v1/ 下没有的路径仍回接口格式的 404
+OWN_PATHS = ("/health", "/models", "/api/v0/models", "/stats", "/models/available",
+             "/config", "/contexts", "/chat/completions")
+OWN_PREFIXES = ("/v1/", "/hub/", "/contexts/", "/model/")
+# 逐跳的头：只管本服务与对端这一段连接，不转给另一头
+HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te",
+               "trailer", "upgrade", "proxy-authorization", "proxy-authenticate"}
+
+
+def own(path: str) -> bool:
+    return path in OWN_PATHS or path.startswith(OWN_PREFIXES)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -145,15 +156,16 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"%X\r\n%s\r\n" % (len(data), data))
         self.wfile.flush()
 
-    def _refused(self, path: str) -> bool:
+    def _refused(self, path: str, json_post: bool = True) -> bool:
         """拒绝本机程序以外的访问，已回错误时返回 True。本服务没有鉴权，防的是网页：
 
         - Host 必须是本机名：网页把自己的域名重绑到 127.0.0.1（DNS 重绑定）后，
           浏览器发来的 Host 仍是那个域名，靠这一条挡住它读 /contexts 等
-        - 带 Origin 的只认本服务自己的页面（网页聊天）：别的网页跨站发请求，
+        - 带 Origin 的只认本服务自己的页面（网页界面）：别的网页跨站发请求，
           浏览器都会带上它的 Origin
         - POST 必须是 application/json：网页不经预检就能跨站发出的 POST 只能是
-          text/plain、表单这几种类型，挡住它切模型、触发下载
+          text/plain、表单这几种类型，挡住它切模型、触发下载。转给网页界面的请求
+          不查这一条（json_post 为假）：它自己有令牌与 Cookie 认证，上传文件也不是 JSON
         """
         port = self.server.server_address[1]
         hosts = self.headers.get_all("Host") or []
@@ -172,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
                         f"只接受本服务自己的页面（http://127.0.0.1:{port}）")
             return True
         ctype = (self.headers.get("Content-Type") or "").strip()
-        if self.command == "POST" and not ctype.lower().startswith("application/json"):
+        if json_post and self.command == "POST" and not ctype.lower().startswith("application/json"):
             self._error(path, 415, "invalid_request_error",
                         f"POST 请求的 Content-Type 必须是 application/json（收到：{ctype or '无'}）")
             return True
@@ -194,7 +206,9 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
         if self._refused(path):
             return
-        if path == "/health":
+        if not own(path):
+            self._web()
+        elif path == "/health":
             # 端口一启动就监听，模型在后台加载：这期间是 loading，不是 ok
             ready, loading = ENGINE.ready, ENGINE.loading
             self._json({"status": "ok" if ready else "loading" if loading else "standby",
@@ -203,9 +217,10 @@ class Handler(BaseHTTPRequestHandler):
                         "format": ENGINE.format if ready else "",
                         "vision": ENGINE.vision if ready else False,
                         "error": str(ENGINE._load_error) if ENGINE._load_error else "",
-                        "loading": loading, "pending": ENGINE.pending})
+                        "loading": loading, "pending": ENGINE.pending,
+                        "web": WEB.status() if WEB else {"status": "off", "error": "", "url": ""}})
         elif path in ("/v1/models", "/api/v0/models", "/models"):
-            # 网页聊天按 input_modalities 决定给不给上传图片
+            # 客户端按 input_modalities 决定给不给上传图片
             vision = getattr(ENGINE, "vision", True)
             modal = {"vision": vision,
                      "input_modalities": ["text", "image", "pdf"] if vision else ["text"]}
@@ -216,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
                 {"id": ENGINE.model_id, "object": "model", "type": "llm",
                  "state": "loaded", "owned_by": "splash", **modal},
             ]})
-        elif path in CHAT_PAGE or CHAT_ASSET.fullmatch(path) or RESPONSE_ID.fullmatch(path):
+        elif RESPONSE_ID.fullmatch(path):
             self._passthrough("GET", path)
         elif path == "/stats":
             st = ENGINE.splash.status()     # 内存与运行状态取自同一次 /status
@@ -260,6 +275,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         assert ENGINE
         path = self.path.split("?")[0]
+        if not own(path):
+            # 请求体原样转给网页界面，不在这里读；拒绝时没读的字节还在连接上，这条连接不再用
+            if self._refused(path, json_post=False):
+                self.close_connection = True
+            else:
+                self._web()
+            return
         # 先把请求体读完再检查：拒绝后连接还要接着用，不能把没读的字节留在上面
         body = self._body()
         if self._refused(path):
@@ -359,13 +381,142 @@ class Handler(BaseHTTPRequestHandler):
             return
         if RESPONSE_ID.fullmatch(path):
             self._passthrough("DELETE", path)
+        elif not own(path):
+            self._web()
         else:
             self._json({"error": f"未知路径 {path}"}, 404)
+
+    def do_HEAD(self):
+        """网页界面的页面与静态资源会用到 HEAD；本服务自己的接口不提供。"""
+        path = self.path.split("?")[0]
+        if self._refused(path):
+            return
+        if own(path):
+            self.send_error(405)
+        else:
+            self._web()
+
+    # -- 网页界面 --
+
+    def _page(self, code: int, title: str, text: str):
+        """给浏览器看的一页说明（网页界面没起来、要登录时）。"""
+        data = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+                f"<title>{html.escape(title)}</title><body style='font:15px/1.7 -apple-system,"
+                "sans-serif;max-width:36em;margin:12vh auto;padding:0 16px'>"
+                f"<h2>{html.escape(title)}</h2><p>{html.escape(text)}</p>").encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _web_down(self, why: str):
+        self.close_connection = True        # 请求体（若有）没读
+        if "text/html" in (self.headers.get("Accept") or ""):
+            self._page(503, "网页界面没有在运行", why + "。模型接口不受影响。")
+        else:
+            self._json({"error": {"message": f"网页界面没有在运行：{why}",
+                                  "type": "overloaded_error"}}, 503)
+
+    def _web(self):
+        """模型接口以外的请求交给网页界面（dsh）。请求原样转过去，Host 也不改：dsh 按它
+        校验来源、给 Cookie 记归属；响应边收边回。WebSocket 升级后两头直接对接字节。"""
+        if WEB is None:
+            self._web_down("服务启动时没有启用网页界面，在仓库目录重新运行 ./install.sh 即可")
+            return
+        if WEB.state != "running":
+            self._web_down(WEB.error or {"starting": "正在启动，几秒后刷新本页"}.get(
+                WEB.state, "已停止"))
+            return
+        if (self.headers.get("Upgrade") or "").lower() == "websocket":
+            self._web_tunnel()
+            return
+        conn = http.client.HTTPConnection("127.0.0.1", WEB.port)
+        try:
+            conn.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
+            for k, v in self.headers.items():
+                if k.lower() not in HOP_HEADERS:
+                    conn.putheader(k, v)
+            conn.endheaders()
+            left = int(self.headers.get("Content-Length") or 0)
+            while left > 0:
+                chunk = self.rfile.read(min(left, 65536))
+                if not chunk:
+                    raise ConnectionResetError("浏览器在请求体发完前断开")
+                conn.send(chunk)
+                left -= len(chunk)
+            resp = conn.getresponse()
+        except (OSError, http.client.HTTPException) as e:
+            conn.close()
+            self._web_down(f"连不上：{e}")
+            return
+        try:
+            if (resp.status == 401 and self.command == "GET"
+                    and "text/html" in (self.headers.get("Accept") or "")):
+                # dsh 自己的提示是「重新打开 dsh web 打印的网址」，用户看不到那个网址
+                resp.read()
+                self._page(401, "需要登录", "点菜单栏 Axis Model 的「网页」按钮，它会带着登录"
+                           "令牌打开本页。每个浏览器登录一次，30 天内有效。")
+                return
+            # 状态行之后的头全部照搬 dsh 的（含 Date），这里不再加自己的
+            self.send_response_only(resp.status, resp.reason)
+            for k, v in resp.getheaders():
+                if k.lower() not in HOP_HEADERS:
+                    self.send_header(k, v)
+            has_body = self.command != "HEAD" and resp.status not in (204, 304)
+            chunked = has_body and resp.getheader("Content-Length") is None
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            while has_body:
+                data = resp.read1(65536)
+                if not data:
+                    break
+                if chunked:
+                    self._chunk(data)
+                else:
+                    self.wfile.write(data)
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
+        except (OSError, http.client.HTTPException):
+            self.close_connection = True        # 浏览器中途走了，或 dsh 中途断开（重启时）
+        finally:
+            conn.close()
+
+    def _web_tunnel(self):
+        """WebSocket：握手原样转过去，之后两头直接对接字节，直到一方关闭。浏览器收到
+        101 之前不会发帧，所以读请求头时缓冲里不会多读进别的字节。"""
+        assert WEB
+        self.close_connection = True
+        try:
+            up = socket.create_connection(("127.0.0.1", WEB.port), timeout=5)
+        except OSError as e:
+            self._web_down(f"连不上：{e}")
+            return
+        up.settimeout(None)
+        head = self.requestline + "\r\n" + "".join(
+            f"{k}: {v}\r\n" for k, v in self.headers.items()) + "\r\n"
+        peer = {self.connection: up, up: self.connection}
+        try:
+            up.sendall(head.encode("latin-1"))      # 头按 latin-1 解析的，原样编回去
+            while True:
+                readable, _, _ = select.select(list(peer), [], [])
+                for s in readable:
+                    data = s.recv(65536)
+                    if not data:
+                        return
+                    peer[s].sendall(data)
+        except OSError:
+            pass
+        finally:
+            up.close()
 
     # -- 转发 --
 
     def _passthrough(self, method: str, path: str):
-        """原样取自 splash，状态码与 Content-Type 照搬（网页聊天页与静态资源等）。"""
+        """原样取自 splash，状态码与 Content-Type 照搬（splash 存下的 Responses 结果）。"""
         assert ENGINE
         conn = http.client.HTTPConnection("127.0.0.1", ENGINE.splash.port, timeout=30)
         try:
@@ -598,7 +749,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    global ENGINE
+    global ENGINE, WEB
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True, help="模型目录（MLX 或 GGUF）")
     ap.add_argument("--model-id", default="local", help="对外显示的模型名，留空或 local 时用目录名")
@@ -608,6 +759,9 @@ def main():
     ap.add_argument("--cache-dir", default="", help="前缀缓存存盘目录，留空则不持久化")
     ap.add_argument("--model-root", action="append", default=[],
                     help="扫描可切换模型的目录，可重复")
+    ap.add_argument("--dsh", default="", help="网页界面 dsh 的私有安装目录（install-dsh.sh 装的），"
+                                              "留空则不起网页界面")
+    ap.add_argument("--dsh-sessions", default="", help="dsh 对话记录目录，留空则放在 dsh 自己的目录里")
     args = ap.parse_args()
 
     # 先占住端口再加载模型。端口被占（另一个实例还在跑）时立刻退出并说清楚，
@@ -632,9 +786,18 @@ def main():
     threading.Thread(target=ENGINE.startup, args=(args.model, args.model_id, state),
                      daemon=True).start()
     threading.Thread(target=ENGINE.watch, daemon=True).start()
+    if args.dsh:
+        # dsh 监听对外端口 +2（+1 是 splash）；登录网址与状态文件一样按端口分开
+        WEB = dsh_backend.Dsh(Path(args.dsh).expanduser(), args.port + 2, args.port,
+                              Path(args.dsh_sessions).expanduser() if args.dsh_sessions else None,
+                              backend.STATE_DIR / f"dsh-login-{args.port}.url")
+        threading.Thread(target=WEB.run, daemon=True).start()
 
     # launchd 停服务发的是 SIGTERM：先让 splash 把前缀缓存写盘再退出，下次启动直接接上
     def _on_term(signum, frame):
+        if WEB:
+            print("[退出] 停止网页界面…", flush=True)
+            WEB.stop()
         if ENGINE:
             print("[退出] 停止推理引擎（缓存先写盘）…", flush=True)
             ENGINE.splash.stop()

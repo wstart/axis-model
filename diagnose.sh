@@ -6,8 +6,11 @@
 PORT="${AXIS_PORT:-1234}"
 LABEL="com.local.mlxserver"
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-LOG="$HOME/Library/Logs/AxisModel/server.log"
+LOG="$HOME/.axis_log/server.log"
+# 旧版的位置：没重跑过 install.sh 的机器还写在这里
+[[ -f "$LOG" ]] || LOG="$HOME/Library/Logs/AxisModel/server.log"
 [[ -f "$LOG" ]] || LOG="$HOME/Library/Logs/QwenToggle/mlxserver.log"
+DSH_DIR="$HOME/Library/Application Support/AxisModel/dsh"
 
 hr() { printf '\n──────── %s ────────\n' "$1"; }
 # 取 JSON 里的一个字段，取不到为空（plutil 系统自带）
@@ -97,14 +100,27 @@ elif [[ -x "$S/engine/splash" ]]; then
     && echo "  ❌ 这是 MTP 头：能过 model-check，但不能单独加载"
 fi
 
-hr "6. plist 里的路径是否真的存在"
+hr "6. 网页界面 dsh"
+if [[ -x "$DSH_DIR/node/bin/node" ]]; then
+  echo "  Node: $("$DSH_DIR/node/bin/node" -v 2>&1)   dsh: $("$DSH_DIR/node/bin/node" \
+    "$DSH_DIR/pkg/lib/node_modules/@deepseek-ai/dsh/lib/bin.js" --version 2>&1 | tail -1)"
+else
+  echo "  ❌ 没装：$DSH_DIR 下没有 Node → 在仓库目录运行 ./install.sh"
+fi
+echo "  状态（/health 的 web）: $(printf '%s' "$H" | plutil -extract web json -o - - 2>/dev/null || echo '服务没有报告')"
+lsof -nP -iTCP:$((PORT + 2)) -sTCP:LISTEN 2>/dev/null | sed 's/^/  /' || echo "  没有进程监听 $((PORT + 2))"
+# 只看登录网址文件在不在、权限对不对，内容是登录令牌，不打出来
+ls -l "$HOME/Library/Application Support/AxisModel/dsh-login-$PORT.url" 2>/dev/null | sed 's/^/  /' \
+  || echo "  没有登录网址文件（网页界面没在运行）"
+
+hr "7. plist 里的路径是否真的存在"
 if [[ -f "$PLIST" ]]; then
   $PY - "$PLIST" <<'PYEOF' 2>/dev/null || echo "  (解析失败)"
 import plistlib, sys, os
 d = plistlib.load(open(sys.argv[1], 'rb'))
 a = d.get('ProgramArguments', [])
 print(f"  解释器: {a[0] if a else '?'}  →  {'✓ 存在' if a and os.path.exists(a[0]) else '❌ 不存在'}")
-for k in ('--model', '--model-root', '--cache-dir', '--context-dir'):
+for k in ('--model', '--model-root', '--cache-dir', '--context-dir', '--dsh', '--dsh-sessions'):
     if k in a:
         v = a[a.index(k) + 1]
         print(f"  {k}: {v}  →  {'✓ 存在' if os.path.exists(v) else '❌ 不存在'}")
@@ -116,7 +132,7 @@ print(f"  环境变量: {d.get('EnvironmentVariables', {})}")
 PYEOF
 fi
 
-hr "7. 模型目录"
+hr "8. 模型目录"
 for R in "$HOME/Desktop/model" "$AXIS_MODEL_ROOT"; do
   [[ -d "$R" ]] || continue
   echo "  $R:"
@@ -135,21 +151,21 @@ for R in "$HOME/Desktop/model" "$AXIS_MODEL_ROOT"; do
     || echo "    (没有完整模型)"
 done
 
-hr "8. 服务日志（最后 60 行）"
+hr "9. 服务日志（最后 60 行）"
 if [[ -f "$LOG" ]]; then
   echo "  文件: $LOG"
   tail -60 "$LOG" | sed 's/^/  /'
 else
   echo "  ❌ 日志文件不存在，服务从未成功启动过"
-  ls -la "$HOME/Library/Logs/AxisModel" "$HOME/Library/Logs/QwenToggle" 2>/dev/null | sed 's/^/  /'
+  ls -la "$HOME/.axis_log" "$HOME/Library/Logs/AxisModel" "$HOME/Library/Logs/QwenToggle" 2>/dev/null | sed 's/^/  /'
 fi
 
-hr "9. 崩溃报告"
+hr "10. 崩溃报告"
 ls -t "$HOME/Library/Logs/DiagnosticReports/"*.ips 2>/dev/null | head -5 | while read -r f; do
   echo "  $(basename "$f")"
 done || echo "  无"
 
-hr "10. 网络（下载相关）"
+hr "11. 网络（下载相关）"
 echo "  HF_ENDPOINT: ${HF_ENDPOINT:-未设置}"
 echo "  hf-mirror 可达性: $(curl -s -o /dev/null -w '%{http_code} / %{time_total}s' --max-time 10 https://hf-mirror.com 2>&1)"
 echo "  系统代理:"

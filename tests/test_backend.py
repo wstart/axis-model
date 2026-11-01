@@ -699,7 +699,7 @@ def test_health_while_loading(fake_engine, serve):
     assert h == {"status": "loading", "model": "Qwen3.8-27B-GGUF-UD-Q4_K_XL", "model_path": "",
                  "format": "", "vision": False, "error": "",
                  "loading": {"model": "Qwen3.8-27B-GGUF-UD-Q4_K_XL", "reason": "startup", "since": 1},
-                 "pending": None}
+                 "pending": None, "web": {"status": "off", "error": "", "url": ""}}
 
 
 def test_health_reports_gguf_model(fake_engine, serve, tmp_path):

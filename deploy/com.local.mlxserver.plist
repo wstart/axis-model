@@ -19,13 +19,18 @@
         <string>--port</string>
         <string>1234</string>
         <string>--context-dir</string>
-        <string>/Users/YOUR_USERNAME/Library/Logs/AxisModel/contexts</string>
+        <string>/Users/YOUR_USERNAME/.axis_log/contexts</string>
         <!-- 前缀缓存存盘，重启后直接接上，省掉几分钟冷启动 -->
         <string>--cache-dir</string>
         <string>/Users/YOUR_USERNAME/Library/Caches/AxisModel/prompt-cache</string>
         <!-- 扫描可切换模型、下载新模型的目录 -->
         <string>--model-root</string>
         <string>/Users/YOUR_USERNAME/Desktop/model</string>
+        <!-- 网页界面 dsh（install-dsh.sh 装的私有 Node 与 dsh）与它的对话记录 -->
+        <string>--dsh</string>
+        <string>/Users/YOUR_USERNAME/Library/Application Support/AxisModel/dsh</string>
+        <string>--dsh-sessions</string>
+        <string>/Users/YOUR_USERNAME/.axis_log/dsh-sessions</string>
     </array>
 
     <!-- 停止时 splash 要把前缀缓存写盘、释放几十 GB 内存，给足时间 -->
@@ -48,9 +53,9 @@
     <integer>15</integer>
 
     <key>StandardOutPath</key>
-    <string>/Users/YOUR_USERNAME/Library/Logs/AxisModel/server.log</string>
+    <string>/Users/YOUR_USERNAME/.axis_log/server.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/YOUR_USERNAME/Library/Logs/AxisModel/server.log</string>
+    <string>/Users/YOUR_USERNAME/.axis_log/server.log</string>
 
     <key>EnvironmentVariables</key>
     <dict>

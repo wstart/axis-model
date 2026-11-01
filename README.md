@@ -1,21 +1,27 @@
 # Axis Model
 
 在 Apple Silicon 上跑本地大模型，给 Claude Code、dsh 和其他 OpenAI 兼容客户端
-当后端，也能直接在浏览器里聊天。
+当后端；浏览器打开 `http://127.0.0.1:1234` 就是 DeepSeek Harness（dsh）的智能体界面。
 
 推理引擎用 [splash](https://github.com/incoai/splash)（DFlash2 推测解码 + 专用
 Metal 内核 + 前缀缓存），外面一层服务负责固定端口与模型名、模型下载与切换、
-采样默认值、统计与请求上下文留存、网页聊天，再加一个 macOS 菜单栏管理应用。
-客户端配置永远不用改：端口、`axis_model` 别名、dsh 用的路径都固定。
+采样默认值、统计与请求上下文留存，并自带一份 [dsh](https://github.com/deepseek-ai/deepseek-harness)
+作网页界面，再加一个 macOS 菜单栏管理应用。客户端配置永远不用改：端口、
+`axis_model` 别名、dsh 用的路径都固定。
 
 ```
 Claude Code ───/v1/messages──────────┐
-dsh ───────────/chat/completions─────┤
+dsh 命令行 ────/chat/completions─────┤
 OpenAI 客户端 ─/v1/responses 等──────┼──> Axis 服务 :1234 ──转发──> splash :1235 ──> 本地模型
-浏览器 ────────GET /（网页聊天）─────┘    （管理 / 统计）           （推理 / 缓存）
+浏览器 ────网页、/api、WebSocket─────┘    （管理 / 统计）           （推理 / 缓存）
+                                          │          ▲
+                       模型接口以外的路径  ▼          │ /v1/messages
+                                   网页界面 dsh :1236 ┘
                                                  ▲
                                     Axis Model.app（菜单栏）
 ```
+
+日志与记录都在 `~/.axis_log`（见「网页界面」）。
 
 ## 实测数据
 
@@ -60,7 +66,9 @@ splash 给每个模型家族配了一个专门训练的 DFlash2 草稿模型（1
 **推理服务**（`mlx_server/`）
 - 推理由 splash 子进程完成，随服务启停；Anthropic Messages、OpenAI Chat
   Completions、OpenAI Responses 三种协议共用一套缓存，前缀缓存落盘、重启后接上
-- 网页聊天也在 :1234 上：浏览器打开 `http://127.0.0.1:1234` 即可
+- 网页界面也在 :1234 上：浏览器打开 `http://127.0.0.1:1234` 就是 dsh（智能体对话、
+  工具调用、读写文件、会话历史），默认用本机模型；自带固定版本的 Node 与 dsh，
+  不依赖机器上原有的 dsh（见「网页界面」）
 - 任何 model 名都接受（Claude Code 后台任务会用 haiku 之类的名字），统一路由到当前模型
 - 支持 MLX 与 GGUF 两种格式；GGUF 仓库里有多个量化版本时只下选中的那个
 - 模型切换不重启服务，切换失败自动回到原来的模型；缺配套草稿模型时自动下载，
@@ -85,7 +93,7 @@ splash 给每个模型家族配了一个专门训练的 DFlash2 草稿模型（1
 - 模型列表标出当前模型、格式（MLX/GGUF）、能否看图，不能加载的置灰并写明原因
 - 粘贴 hf-mirror / ModelScope 模型链接即可下载（aria2c 多线程，支持断点续传；
   大文件自动走 ModelScope 国内 CDN，见「下载器」）；GGUF 仓库可选其中一个版本
-- 请求上下文查看器、运行日志
+- 请求上下文查看器、运行日志；「网页」按钮带着登录令牌打开网页界面
 
 ## 安装
 
@@ -94,9 +102,11 @@ git clone https://github.com/wstart/axis-model && cd axis-model
 ./install.sh
 ```
 
-脚本会检查环境、装依赖（splash / aria2）、编译菜单栏应用并装进
-`/Applications`、配置开机自启的推理服务并启动，最多等 10 分钟到服务就绪
-（待命时打印原因）。**安装过程不下载模型**：没有本地模型时服务以待命模式
+脚本会检查环境、装依赖（splash / aria2，以及网页界面用的 Node 与 dsh：
+`install-dsh.sh` 装进 Axis 自己的目录，约 1 GB、2–3 分钟，走 npmmirror 国内镜像）、
+编译菜单栏应用并装进 `/Applications`、配置开机自启的推理服务并启动，最多等
+10 分钟到服务就绪（待命时打印原因）。dsh 没装上（比如断网）不影响模型接口，
+网络恢复后重跑 `./install.sh` 即可。**安装过程不下载模型**：没有本地模型时服务以待命模式
 启动（菜单栏图标黄色），装好后点开「模型库」粘贴 `unsloth/Qwen3.8-27B-GGUF`、
 选 `UD-Q4_K_XL`（约 17.6 GB，能看图）下载，或用「从目录加载」指向已有模型。
 已有服务在跑的话沿用它正在用的模型和解释器；沿用不到时优先 27B GGUF，
@@ -109,14 +119,19 @@ Python 3.10+（服务只用标准库）、Swift 5.9+（Xcode 命令行工具）�
 提示未安装 splash。在仓库目录跑一次 `./install.sh` 即可（装 splash、重写服务
 配置、清掉旧版留在缓存目录里的 `slot-*.safetensors`，模型与设置都沿用）。
 
+从加网页界面之前的版本更新过来的：同样要跑一次 `./install.sh`（装 dsh、把
+`~/Library/Logs/AxisModel` 里的日志与请求记录搬到 `~/.axis_log` 并删掉旧目录、重写服务
+配置）。不手工跑的话，应用内「更新」第二次起会发现服务配置是旧版，自动改跑 `install.sh`。
+
 卸载：
 
 ```bash
-./uninstall.sh            # 保留模型文件
-./uninstall.sh --purge    # 连模型一起删
+./uninstall.sh            # 保留模型文件，以及网页界面的配置与对话记录
+./uninstall.sh --purge    # 连模型、dsh 配置与 ~/.axis_log 一起删
 ```
 
-卸载会停服务、删 LaunchAgent、移除 `/Applications/Axis Model.app` 及其登录项。
+卸载会停服务、删 LaunchAgent、移除 `/Applications/Axis Model.app` 及其登录项、
+删掉日志与请求上下文和装的 Node 与 dsh。
 
 更新：菜单栏应用每 6 小时 `git fetch` 一次，落后 `origin/main` 时发系统通知，
 面板顶部出现「有新版本 · 落后 N 个提交」和「更新」按钮；点一下就拉代码、
@@ -166,11 +181,41 @@ export ANTHROPIC_MODEL=axis_model
 claude
 ```
 
-dsh 见 `deploy/dsh/README.md`。
+自己另装的 dsh（命令行、headless）见 `deploy/dsh/README.md`；网页界面不用配置，见下节。
 
 其他 OpenAI 兼容客户端：Base URL 填 `http://127.0.0.1:1234/v1`，模型名
 `axis_model`，API Key 随便填；Chat Completions 与 Responses 两种接口都支持。
-浏览器打开 `http://127.0.0.1:1234` 就是网页聊天。
+
+## 网页界面
+
+点菜单栏的「网页」按钮，默认浏览器打开 `http://127.0.0.1:1234`，就是
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（dsh）的界面：
+智能体对话、执行命令、读写文件、会话历史，默认模型是「Axis 本地模型」（经 :1234
+调当前加载的模型，菜单栏换模型后它跟着换）。
+
+- **登录**：dsh 每次启动生成新的登录令牌。「网页」按钮带着令牌打开，浏览器换到一个
+  30 天有效的 Cookie，dsh 重启后仍有效，之后直接打开 `http://127.0.0.1:1234` 即可。
+  没登录过的浏览器直接打开会看到说明页，让你从菜单栏进入
+- **私有安装**：`install-dsh.sh` 把固定版本的 Node（v24.22.1，按官方 SHA-256 核对）与
+  dsh（0.2.1-rc.5）装进 `~/Library/Application Support/AxisModel/dsh/`；dsh 自己的配置
+  （`DSH_HOME`）也在这里的 `home/`。机器上原有的 Node、dsh 和 `~/.dsh` 都不动
+- **进程**：服务把 dsh 当子进程起在 :1236（对外端口 +2），模型接口以外的路径（页面、
+  `/api`、WebSocket）原样转给它。dsh 崩溃会自动重启（10 分钟内启动 3 次都失败就不再重启），起不来时
+  模型接口照常可用，菜单栏「网页」格子下写「未运行」，原因在 `/health` 的 `web` 与日志里
+- **配置**：第一次启动时用 dsh 的 web 模板新建 profile `axis`，写入本机模型并设为默认。
+  dsh「设置 → 模型」里的修改也存在这份 `cordis.patch.yml` 里，Axis 之后不再覆盖；
+  想恢复默认就删掉 `home/profiles/axis`，下次启动重建
+- **遥测**：启动 dsh 时设了 `DSH_TELEMETRY_DISABLED=1`，不向 DeepSeek 回传任何数据
+
+日志与记录都在 `~/.axis_log`：
+
+```
+server.log        服务日志（splash 与 dsh 的输出也在里面，分别带 [splash]、[dsh] 前缀）
+update.log        应用内「更新」的输出；build.log 是编译菜单栏应用的输出
+app.log           菜单栏应用自己的日志
+contexts/         请求上下文（每次请求一份 JSON，最多留 200 份）
+dsh-sessions/     网页界面的对话记录（dsh 的会话文件）
+```
 
 ## 选模型
 
@@ -223,7 +268,6 @@ convert(hf_path="path/to/bf16", mlx_path="path/to/8bit", quantize=True, q_bits=8
 ## 接口
 
 ```
-GET  /                     网页聊天
 POST /v1/messages          Anthropic 协议（支持 stream），转发给 splash
 POST /v1/messages/count_tokens
 POST /chat/completions     OpenAI/DeepSeek 协议（dsh 用，支持 stream），转发给 splash；
@@ -231,7 +275,8 @@ POST /chat/completions     OpenAI/DeepSeek 协议（dsh 用，支持 stream）�
 POST /v1/responses         OpenAI Responses 协议，转发给 splash
 GET  /v1/models            模型列表（axis_model 与当前模型，含能否看图）
 GET  /health               status：loading=正在加载模型，ok=可用，standby=待命（error 给原因）；
-                           model_path 是当前模型目录，pending 是等草稿下完再加载的模型
+                           model_path 是当前模型目录，pending 是等草稿下完再加载的模型；
+                           web 是网页界面的状态（running/starting/failed/missing/off 与原因）
 GET  /stats                TPM/RPM、缓存命中率（窗口与累计）、内存（GiB）、最近请求的首字延迟与
                            生成/预填速度、上下文上限、正在处理的请求及其预填进度、温度与内存压力
 GET  /contexts             最近请求；/contexts/<id> 取完整上下文
@@ -241,6 +286,8 @@ POST /model/inspect        检查任意目录能否由 splash 加载（含模型
 POST /hub/resolve          解析粘贴的链接/仓库名，返回体积等信息；GGUF 仓库另给 variants（各版本）
 POST /hub/download         下载；GGUF 仓库用 variant 选版本，落到 <模型根目录>/<仓库名>-<版本名>/；
                            /hub/status 查进度；/hub/stop 停止
+其他路径                    网页界面（dsh）：页面、/api、WebSocket 原样转给它；/v1/ 下的
+                           未知路径不转，回接口格式的 404
 ```
 
 ## 安全
@@ -256,6 +303,14 @@ POST /hub/download         下载；GGUF 仓库用 variant 选版本，落到 <�
 
 Claude Code、dsh 等客户端不带 Origin，不受影响；用 curl 发 POST 时记得带
 `-H 'Content-Type: application/json'`。
+
+网页界面（dsh）能在这台机器上执行命令、读写文件，所以它另有一道认证：
+
+- 前两条照样挡在它前面；转给它的 POST 不要求 JSON（上传文件不是 JSON），由它自己的
+  令牌与 Cookie 认证。Cookie 是 `SameSite=Strict`，外站网页发的请求带不上
+- 登录令牌只写进仅本用户可读（0600）的 `~/Library/Application Support/AxisModel/dsh-login-<端口>.url`，
+  不经 HTTP 发给任何人：本机其他账户也连得上 :1234，不能让它们拿到令牌；
+  令牌也不进日志
 
 ## 已知限制
 

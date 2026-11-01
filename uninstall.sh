@@ -22,8 +22,15 @@ defaults delete local.axismodel 2>/dev/null || true
 printf "  ${GREEN}✓${NC} Axis Model.app 与偏好设置\n"
 
 printf "${BOLD}▸ 清理数据${NC}\n"
+LOG_DIR="$HOME/.axis_log"
+DSH_DIR="$HOME/Library/Application Support/AxisModel/dsh"
 rm -rf "$HOME/Library/Caches/AxisModel" && printf "  ${GREEN}✓${NC} 前缀缓存\n"
-rm -rf "$HOME/Library/Logs/AxisModel"   && printf "  ${GREEN}✓${NC} 日志与请求上下文\n"
+# 旧版的日志在 ~/Library/Logs 下，一并清掉
+rm -rf "$LOG_DIR"/*.log "$LOG_DIR/contexts" "$HOME/Library/Logs/AxisModel" \
+    && printf "  ${GREEN}✓${NC} 日志与请求上下文\n"
+# 网页界面：装的 Node 与 dsh（约 1 GB）删掉；dsh 的配置与对话记录是用户的数据，--purge 才删
+rm -rf "$DSH_DIR/node" "$DSH_DIR/pkg" "$HOME/Library/Application Support/AxisModel"/dsh-login-*.url \
+    && printf "  ${GREEN}✓${NC} 网页界面 dsh 程序\n"
 
 if (( PURGE )); then
     MODEL_ROOT="${AXIS_MODEL_ROOT:-$HOME/Desktop/model}"
@@ -43,8 +50,10 @@ if (( PURGE )); then
         printf "  ${YELLOW}!${NC} splash 留下的数据（准备好的模型链接等，%s）没动，确定没有别的程序在用 splash 的话可手动删除：\n" "$SZ"
         printf "    rm -rf \"%s\"\n" "$SPLASH_DATA"
     fi
+    rm -rf "$LOG_DIR" "$DSH_DIR" && printf "  ${GREEN}✓${NC} 网页界面的配置与对话记录\n"
 else
     printf "  ${DIM}模型文件保留（加 --purge 可一并删除）${NC}\n"
+    printf "  ${DIM}网页界面的对话记录（%s/dsh-sessions）与配置保留（加 --purge 可一并删除）${NC}\n" "$LOG_DIR"
 fi
 
 printf "  ${DIM}推理引擎 splash 保留（别的程序也可能在用）：brew uninstall splash 可移除${NC}\n"

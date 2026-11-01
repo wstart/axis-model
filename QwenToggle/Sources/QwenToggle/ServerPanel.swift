@@ -322,7 +322,7 @@ struct SettingsView: View {
                 Toggle(isOn: $draft.enableThinking) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("启用思考模式")
-                        Text("关闭后模型不再生成 <think> 段。实测同一问题 47→2 token、2.8→0.4 秒，答案一致；复杂推理任务建议开启。会覆盖客户端自己的思考设置，网页聊天同样生效。")
+                        Text("关闭后模型不再生成 <think> 段。实测同一问题 47→2 token、2.8→0.4 秒，答案一致；复杂推理任务建议开启。会覆盖客户端自己的思考设置，网页界面同样生效。")
                             .font(.system(size: 10))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)

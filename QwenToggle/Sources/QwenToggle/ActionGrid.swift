@@ -9,6 +9,10 @@ struct ActionGrid: View {
 
     var body: some View {
         HStack(spacing: 6) {
+            // 打开的是浏览器，不把本应用拉回前台
+            item("网页", "globe", .teal, caption: webCaption, activate: false) {
+                s.openWeb()
+            }
             item("模型库", "shippingbox.fill", .orange,
                  progress: s.download.running ? s.download.percent / 100 : nil,
                  caption: downloadCaption) {
@@ -27,6 +31,15 @@ struct ActionGrid: View {
         }
     }
 
+    /// 网页界面没就绪时在格子下方说一声；服务连不上、旧服务不报时不显示
+    private var webCaption: String? {
+        switch s.health.web {
+        case "", "running": return nil
+        case "starting":    return "启动中"
+        default:            return s.health.reachable ? "未运行" : nil
+        }
+    }
+
     /// 下载中在格子下方显示「45% · 8.2MB/s」，卡住时改显示警示
     private var downloadCaption: String? {
         guard s.download.running else { return nil }
@@ -38,12 +51,12 @@ struct ActionGrid: View {
     }
 
     private func item(_ title: String, _ icon: String, _ tint: Color,
-                      progress: Double? = nil, caption: String? = nil,
+                      progress: Double? = nil, caption: String? = nil, activate: Bool = true,
                       action: @escaping () -> Void) -> some View {
         ActionButton(title: title, icon: icon, tint: tint,
                      progress: progress, caption: caption) {
             action()
-            NSApp.activate(ignoringOtherApps: true)
+            if activate { NSApp.activate(ignoringOtherApps: true) }
         }
     }
 }

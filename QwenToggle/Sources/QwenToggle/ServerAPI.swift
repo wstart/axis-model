@@ -259,6 +259,9 @@ enum ServerAPI {
         var error = ""
         var loading: Loading?
         var pending: Pending?
+        /// 网页界面（dsh）：running / starting / stopped / missing / failed / off；旧服务不报时为空
+        var web = ""
+        var webError = ""
 
         /// 服务进程在、管理接口（下载、切模型）可用
         var reachable: Bool { status != .down }
@@ -288,6 +291,10 @@ enum ServerAPI {
         if let p = j["pending"] as? [String: Any] {
             h.pending = .init(model: p["model"] as? String ?? "", path: p["path"] as? String ?? "",
                               draftRepo: p["draft_repo"] as? String ?? "")
+        }
+        if let w = j["web"] as? [String: Any] {
+            h.web = w["status"] as? String ?? ""
+            h.webError = w["error"] as? String ?? ""
         }
         return h
     }

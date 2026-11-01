@@ -19,7 +19,7 @@ launchctl load ~/Library/LaunchAgents/com.local.mlxserver.plist
 launchctl list | grep mlxserver     # PID 和上次退出码
 launchctl unload ~/Library/LaunchAgents/com.local.mlxserver.plist   # 停
 launchctl load   ~/Library/LaunchAgents/com.local.mlxserver.plist   # 起
-tail -f ~/Library/Logs/AxisModel/server.log                     # 日志
+tail -f ~/.axis_log/server.log                                  # 日志
 curl -s http://127.0.0.1:1234/health                            # 状态
 ```
 

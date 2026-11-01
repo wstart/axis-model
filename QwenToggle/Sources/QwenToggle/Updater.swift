@@ -179,7 +179,9 @@ final class Updater: ObservableObject {
     }
 
     private func launch(_ script: String, args: [String]) {
-        let logPath = NSHomeDirectory() + "/Library/Logs/AxisModel/update.log"
+        let logPath = Target.logDir + "/update.log"
+        // 目录不在时 shell 的 >> 重定向直接失败，更新脚本根本跑不起来
+        try? FileManager.default.createDirectory(atPath: Target.logDir, withIntermediateDirectories: true)
         log.log(.info, "开始更新，服务与本应用会重启", detail: "日志: \(logPath)")
 
         let p = Process()

@@ -49,6 +49,17 @@ final class StatusLogicTests: XCTestCase {
         XCTAssertEqual(p.modelPath, "/m/A")
     }
 
+    func testHealthWebInterface() {
+        let h = ServerAPI.parseHealth(json(#"""
+            {"status": "ok", "model": "A", "web": {"status": "failed", "error": "进程已退出",
+             "url": "http://127.0.0.1:1234/"}}
+            """#))
+        XCTAssertEqual(h.web, "failed")
+        XCTAssertEqual(h.webError, "进程已退出")
+        // 加网页界面之前的服务不报这一项
+        XCTAssertEqual(ServerAPI.parseHealth(json(#"{"status": "ok", "model": "A"}"#)).web, "")
+    }
+
     func testHealthNotOurServer() {
         // 连不上，或 1234 端口被别的程序占着、回的 JSON 没有 status
         XCTAssertEqual(ServerAPI.parseHealth(nil).status, .down)
