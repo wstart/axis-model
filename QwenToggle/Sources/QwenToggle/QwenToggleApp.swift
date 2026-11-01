@@ -10,6 +10,7 @@ struct QwenToggleApp: App {
 
     init() {
         LoginItem.handleCommandLine()          // uninstall.sh 用的 --unregister-login-item
+        SingleInstance.quitOlder()
         LoginItem.configureOnFirstLaunch()
         Notifier.requestAuthorization()
     }

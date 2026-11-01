@@ -36,6 +36,29 @@ enum Notifier {
     }
 }
 
+/// 同一个应用只留一个实例。仓库编译目录、另一个克隆里也各有一份同 ID 的 Axis Model.app，
+/// 从那里启动的实例脚本按路径结束不掉，更新后菜单栏就会出现两个图标：新启动的让比它早
+/// 启动的退出。只管比自己早的，两个同时启动时不会互相结束。
+@MainActor
+enum SingleInstance {
+    static func quitOlder() {
+        let me = NSRunningApplication.current
+        guard let id = Bundle.main.bundleIdentifier else { return }
+        let mine = me.launchDate ?? Date()
+        let older = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter {
+            $0.processIdentifier != me.processIdentifier && ($0.launchDate ?? .distantPast) <= mine
+        }
+        guard !older.isEmpty else { return }
+        older.forEach { $0.terminate() }
+        // 卡住、不响应退出请求的，3 秒后强制结束
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+            older.filter { !$0.isTerminated }.forEach { $0.forceTerminate() }
+        }
+        LogStore.shared.log(.info, "已让另外 \(older.count) 个在运行的 Axis Model 退出",
+                            detail: older.compactMap { $0.bundleURL?.path }.joined(separator: "\n"))
+    }
+}
+
 /// 登录项：用 SMAppService 而不是 AppleScript 改 System Events，
 /// 不触发「终端想控制系统事件」的授权弹窗，且在系统设置的登录项里以应用名显示。
 @MainActor

@@ -10,7 +10,7 @@ struct MenuView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
-            if u.behind > 0 || u.updating {
+            if u.behind > 0 || u.updating || u.progress != nil {
                 updateBanner.padding(.top, 10)
             }
             Divider().padding(.vertical, 10)
@@ -32,42 +32,116 @@ struct MenuView: View {
 
     // MARK: 更新
 
-    /// 有新版本时紧贴标题显示，比藏在底部一行小字醒目；点「更新」会重启服务与本应用
+    /// 紧贴标题显示，比藏在底部一行小字醒目。三种样子：有新版本（点「更新」）、
+    /// 更新中（第几步 + 进度条）、更新结束（成功，或失败原因 +「查看日志」「重试」）
+    @ViewBuilder
     private var updateBanner: some View {
+        if u.updating, let p = u.progress {
+            updateRunning(p)
+        } else if let p = u.progress, p.state != .running {
+            updateResult(p)
+        } else {
+            updateAvailable
+        }
+    }
+
+    private var updateAvailable: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.down.circle.fill")
                     .foregroundStyle(.blue)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(u.updating ? "正在更新…" : "有新版本 · 落后 \(u.behind) 个提交")
+                    Text("有新版本 · 落后 \(u.behind) 个提交")
                         .font(.system(size: 11.5, weight: .medium))
-                    Text(u.updating ? "服务与本应用稍后会自动重启"
-                                    : "更新会重启推理服务（缓存先存盘），正在跑的请求会中断")
+                    Text("更新会重启推理服务（缓存先存盘），正在跑的请求会中断")
                         .font(.system(size: 9.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
-                if u.updating {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Button("更新") { u.update() }
-                        .controlSize(.small)
-                        .buttonStyle(.borderedProminent)
-                }
+                Button("更新") { u.update() }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
             }
-            if !u.summary.isEmpty && !u.updating {
-                ForEach(u.summary.prefix(3), id: \.self) { line in
-                    Text("· " + line)
-                        .font(.system(size: 9.5))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
+            ForEach(u.summary.prefix(3), id: \.self) { line in
+                Text("· " + line)
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
             }
         }
         .padding(9)
         .background(RoundedRectangle(cornerRadius: 7).fill(Color.blue.opacity(0.08)))
+    }
+
+    private func updateRunning(_ p: UpdateProgress) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(p.step > 0 ? "正在更新 · 第 \(p.step)/\(p.total) 步" : "正在更新…")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Text(p.title)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Button("日志") { u.openLog() }
+                    .controlSize(.small)
+            }
+            // 已做完的步数；当前这步做到一半算半步，进度条不会停在 0
+            ProgressView(value: Double(max(p.step, 1)) - 0.5, total: Double(max(p.total, 1)))
+                .progressViewStyle(.linear)
+            Text("菜单栏应用会在编译完后自动重启一次，之后接着显示进度")
+                .font(.system(size: 9))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(9)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.blue.opacity(0.08)))
+    }
+
+    private func updateResult(_ p: UpdateProgress) -> some View {
+        let failed = p.state == .failed
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: failed ? "xmark.octagon.fill" : "checkmark.circle.fill")
+                    .foregroundStyle(failed ? .red : .green)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(failed ? (p.step > 0 ? "更新失败（第 \(p.step)/\(p.total) 步）" : "更新失败")
+                                : "更新完成 · \(AppVersion.display)")
+                        .font(.system(size: 11.5, weight: .medium))
+                    Text(p.message)
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(failed ? .primary : .secondary)
+                        .lineLimit(5)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+                Spacer()
+                Button {
+                    u.dismiss()
+                } label: {
+                    Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("关闭")
+            }
+            if failed {
+                HStack(spacing: 8) {
+                    Button("查看日志") { u.openLog() }
+                    Button("重试") { u.update() }
+                        .buttonStyle(.borderedProminent)
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(9)
+        .background(RoundedRectangle(cornerRadius: 7)
+            .fill((failed ? Color.red : Color.green).opacity(0.08)))
     }
 
     // MARK: 标题

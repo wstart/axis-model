@@ -60,6 +60,39 @@ final class StatusLogicTests: XCTestCase {
         XCTAssertEqual(ServerAPI.parseHealth(json(#"{"status": "ok", "model": "A"}"#)).web, "")
     }
 
+    // MARK: 更新进度
+
+    func testUpdateProgressParse() {
+        // update.sh 的 status() 原样写出的格式；失败原因里带 = 也不能截断
+        let p = UpdateProgress.parse("""
+            state=failed
+            step=4
+            total=5
+            title=重编译菜单栏应用（约 1 分钟）
+            message=编译失败，见 /Users/x/.axis_log/build.log（a=b）
+            pid=4242
+            time=1793520000
+            """)
+        XCTAssertEqual(p?.state, .failed)
+        XCTAssertEqual(p?.step, 4)
+        XCTAssertEqual(p?.total, 5)
+        XCTAssertEqual(p?.title, "重编译菜单栏应用（约 1 分钟）")
+        XCTAssertEqual(p?.message, "编译失败，见 /Users/x/.axis_log/build.log（a=b）")
+        XCTAssertEqual(p?.pid, 4242)
+        XCTAssertEqual(p?.time, Date(timeIntervalSince1970: 1793520000))
+
+        XCTAssertNil(UpdateProgress.parse("step=1\n"))              // 没有 state
+        XCTAssertNil(UpdateProgress.parse("state=paused\n"))        // 不认识的 state
+    }
+
+    func testUpdateProgressAlive() {
+        var p = UpdateProgress(state: .running, pid: getpid())
+        XCTAssertTrue(p.alive)
+        p.state = .done
+        XCTAssertFalse(p.alive)                                      // 结束了就不算在跑
+        XCTAssertFalse(UpdateProgress(state: .running, pid: 0).alive)
+    }
+
     func testHealthNotOurServer() {
         // 连不上，或 1234 端口被别的程序占着、回的 JSON 没有 status
         XCTAssertEqual(ServerAPI.parseHealth(nil).status, .down)

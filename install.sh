@@ -193,11 +193,9 @@ fi
 
 # ---------- 4. 编译并安装应用 ----------
 say "编译并安装菜单栏应用"
-# 旧实例在跑的话先退出：覆盖 .app 后旧进程还挂着旧界面，看起来像没更新
-pkill -f "^$APP_DEST/$APP_NAME.app/Contents/MacOS/" 2>/dev/null || true
-pkill -f "/QwenToggle.app/Contents/MacOS/" 2>/dev/null || true
+mkdir -p "$LOG_DIR"
 cd "$REPO_DIR/QwenToggle"
-./build.sh "$APP_DEST" >/dev/null 2>&1 || die "编译失败，试试单独运行 QwenToggle/build.sh 看报错"
+./build.sh "$APP_DEST" >"$LOG_DIR/build.log" 2>&1 || die "编译失败，见 ~/.axis_log/build.log"
 ok "$APP_DEST/$APP_NAME.app 已安装（首次启动会自动加入登录项）"
 cd "$REPO_DIR"
 # 应用装在 /Applications 后不知道仓库在哪，服务代码位置、模型目录、
@@ -206,6 +204,13 @@ defaults write "$APP_ID" serverDir -string "$REPO_DIR/mlx_server"
 defaults write "$APP_ID" modelRoot -string "$MODEL_ROOT"
 defaults write "$APP_ID" python -string "$PY"
 defaults write "$APP_ID" port -int "$PORT"
+# 换上新应用：旧实例全部退出再打开新编的。按进程名找而不按路径，仓库编译目录、别的克隆
+# 里那份同 ID 的应用启动的实例也得退出，否则菜单栏上会有两个图标。写完 defaults 再开，
+# 新应用读到的端口才对
+pkill -x QwenToggle 2>/dev/null || true
+for _ in $(seq 1 20); do pgrep -x QwenToggle >/dev/null || break; sleep 0.5; done
+pkill -9 -x QwenToggle 2>/dev/null || true
+open "$APP_DEST/$APP_NAME.app" && ok "菜单栏应用已启动"
 
 # ---------- 5. 配置服务 ----------
 say "配置推理服务"
@@ -341,8 +346,6 @@ case "$WEB" in
     starting) dim "网页界面启动中，稍后点菜单栏「网页」按钮打开" ;;
     *)        warn "网页界面没有运行${WEB:+（状态 ${WEB}）}，原因见 ~/.axis_log/server.log 里的 [dsh] 行" ;;
 esac
-
-open "$APP_DEST/$APP_NAME.app" 2>/dev/null && ok "菜单栏应用已启动"
 
 # ---------- 完成 ----------
 cat <<DONE

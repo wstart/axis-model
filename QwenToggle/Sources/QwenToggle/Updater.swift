@@ -1,12 +1,52 @@
 import Foundation
 import AppKit
 
+/// update.sh 写在 ~/.axis_log/update-status 里的进度：一行一个 key=value，
+/// 有 state（running / done / failed）、第几步、共几步、步骤名、结果或失败原因、脚本 PID。
+struct UpdateProgress: Sendable, Equatable {
+    enum State: String, Sendable { case running, done, failed }
+    var state: State
+    var step = 0
+    var total = 0
+    var title = ""
+    var message = ""
+    var pid: Int32 = 0
+    var time = Date()
+
+    static var path: String { Target.logDir + "/update-status" }
+
+    static func parse(_ text: String) -> UpdateProgress? {
+        var kv: [String: String] = [:]
+        for line in text.split(separator: "\n") {
+            guard let i = line.firstIndex(of: "=") else { continue }
+            kv[String(line[..<i])] = String(line[line.index(after: i)...])
+        }
+        guard let state = kv["state"].flatMap(State.init(rawValue:)) else { return nil }
+        var p = UpdateProgress(state: state)
+        p.step = Int(kv["step"] ?? "") ?? 0
+        p.total = Int(kv["total"] ?? "") ?? 0
+        p.title = kv["title"] ?? ""
+        p.message = kv["message"] ?? ""
+        p.pid = Int32(kv["pid"] ?? "") ?? 0
+        p.time = Date(timeIntervalSince1970: Double(kv["time"] ?? "") ?? 0)
+        return p
+    }
+
+    static func read() -> UpdateProgress? {
+        (try? String(contentsOfFile: path, encoding: .utf8)).flatMap(parse)
+    }
+
+    /// 脚本还在跑。状态是 running 而进程已经没了，说明它被杀掉了，没来得及写结果
+    var alive: Bool { state == .running && pid > 0 && kill(pid, 0) == 0 }
+}
+
 /// 自动检查更新。
 ///
 /// 更新源就是仓库的 origin/main：项目靠 git clone + install.sh 安装，服务从
-/// 仓库目录跑，没有 Release 产物，也就不需要 Sparkle 那套。这里只做两件事：
-/// 定期 `git fetch` 看落后多少，以及把 update.sh 脱离本进程跑起来——
-/// 脚本会重启服务和本应用，所以不能等它的结果，成败靠通知与日志。
+/// 仓库目录跑，没有 Release 产物，也就不需要 Sparkle 那套。这里做三件事：
+/// 定期 `git fetch` 看落后多少；把 update.sh 当子进程跑起来；读它写的进度文件，
+/// 显示第几步、失败原因。脚本编译完新应用后会结束本应用、打开新的，新应用启动时
+/// 从进度文件接着显示后面的步骤。
 @MainActor
 final class Updater: ObservableObject {
     @Published var behind = 0                 // 落后 origin/main 的提交数
@@ -14,11 +54,17 @@ final class Updater: ObservableObject {
     @Published var checking = false
     @Published var updating = false
     @Published var lastChecked: Date?
-    @Published var error: String?
+    @Published var error: String?             // 检查更新失败的原因
+    /// 正在跑或刚结束（没被关掉）的那次更新；结束后面板上显示结果
+    @Published var progress: UpdateProgress?
 
     private let log = LogStore.shared
     private var timer: Timer?
+    private var progressTimer: Timer?
     private var notifiedBehind = 0            // 已为几个提交发过通知，避免重复弹
+    private var launchedAt = Date.distantPast // 本应用发起更新的时刻，早于它的进度是上一次的
+    private static let dismissedKey = "updateResultDismissed"
+    static var logPath: String { Target.logDir + "/update.log" }
 
     /// 仓库根目录：defaults 里的 serverDir 是 <repo>/mlx_server
     nonisolated static var repoDir: String {
@@ -39,6 +85,7 @@ final class Updater: ObservableObject {
 
     private func begin() {
         announceIfJustUpdated()
+        resume()
         guard available else { return }
         // 启动后稍等再查：让服务探测、模型列表先跑完，别一开机就抢网络
         DispatchQueue.main.asyncAfter(deadline: .now() + 15) { self.check(silent: true) }
@@ -57,6 +104,80 @@ final class Updater: ObservableObject {
         guard let prev, prev != cur else { return }
         log.log(.success, "已更新：\(prev) → \(cur)")
         Notifier.post("Axis Model 已更新", "\(prev) → \(cur)")
+    }
+
+    // MARK: - 进度
+
+    /// 启动时接上进度：本应用多半就是被更新脚本重启的，后面几步接着显示；刚结束、
+    /// 还没被关掉的结果也显示出来
+    private func resume() {
+        guard let p = UpdateProgress.read() else { return }
+        let age = Date().timeIntervalSince(p.time)
+        if p.alive {
+            progress = p
+            updating = true
+            log.log(.info, "更新进行中：第 \(p.step)/\(p.total) 步 \(p.title)")
+            startPolling()
+        } else if p.time.timeIntervalSince1970 > UserDefaults.standard.double(forKey: Self.dismissedKey),
+                  age < 3600 {
+            finish(p.state == .running
+                   ? UpdateProgress(state: .failed, step: p.step, total: p.total, title: p.title,
+                                    message: "更新没有跑完就中断了（第 \(p.step) 步：\(p.title)），详情见日志",
+                                    time: p.time)
+                   : p, announce: false)
+        }
+    }
+
+    private func startPolling() {
+        progressTimer?.invalidate()
+        progressTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.pollProgress() }
+        }
+    }
+
+    private func pollProgress() {
+        // 早于本应用发起更新的是上一次的结果，脚本还没来得及写第一步
+        guard let p = UpdateProgress.read(), p.time >= launchedAt.addingTimeInterval(-1) else { return }
+        if p.state == .running {
+            if p != progress { progress = p }
+            if !p.alive && p.pid > 0 {
+                finish(UpdateProgress(state: .failed, step: p.step, total: p.total, title: p.title,
+                                      message: "更新脚本意外退出（第 \(p.step) 步：\(p.title)），详情见日志"))
+            }
+        } else {
+            finish(p)
+        }
+    }
+
+    /// 更新有了结果。announce：失败时发系统通知（启动时补显示上一次的结果不发）
+    private func finish(_ p: UpdateProgress, announce: Bool = true) {
+        progressTimer?.invalidate()
+        progressTimer = nil
+        updating = false
+        progress = p
+        switch p.state {
+        case .failed:
+            log.log(.error, "更新失败：\(p.message)", detail: "日志: \(Self.logPath)")
+            if announce { Notifier.post("Axis Model 更新失败", p.message) }
+        case .done:
+            log.log(.success, p.message)
+            behind = 0
+            summary = []
+        case .running:
+            break
+        }
+    }
+
+    /// 关掉面板上的更新结果
+    func dismiss() {
+        if let p = progress {
+            UserDefaults.standard.set(p.time.timeIntervalSince1970, forKey: Self.dismissedKey)
+        }
+        progress = nil
+    }
+
+    func openLog() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: Self.logPath))
     }
 
     // MARK: - 检查
@@ -141,12 +262,14 @@ final class Updater: ObservableObject {
 
     // MARK: - 更新
 
-    /// 脱离本进程跑 update.sh：脚本会杀掉并重启本应用，若作为普通子进程跑，
-    /// 会随本应用一起被收掉。用 nohup + & 交给 launchd 收养。
+    /// 跑 update.sh。当普通子进程跑就行：脚本中途结束本应用时它不会被一起收掉（实测），
+    /// 本应用还在时也能直接知道它退出了
     func update() {
         guard available, !updating else { return }
         updating = true
         error = nil
+        launchedAt = Date()
+        progress = UpdateProgress(state: .running, step: 0, total: 5, title: "启动更新脚本")
         let repo = Self.repoDir
         let script = repo + "/update.sh"
         if FileManager.default.isExecutableFile(atPath: script) {
@@ -162,15 +285,11 @@ final class Updater: ObservableObject {
             await MainActor.run { [weak self] in
                 guard let self else { return }
                 guard r.code == 0 else {
-                    self.updating = false
-                    self.error = "git pull 失败：" + Self.firstLine(r.output)
-                    self.log.log(.error, self.error!)
+                    self.fail("git pull 失败：" + Self.firstLine(r.output))
                     return
                 }
                 guard FileManager.default.isExecutableFile(atPath: script) else {
-                    self.updating = false
-                    self.error = "拉取后仍没有 update.sh，请手工在仓库目录运行 ./install.sh"
-                    self.log.log(.error, self.error!)
+                    self.fail("拉取后仍没有 update.sh，请手工在仓库目录运行 ./install.sh")
                     return
                 }
                 self.launch(script, args: ["--force"])
@@ -178,25 +297,54 @@ final class Updater: ObservableObject {
         }
     }
 
+    /// 脚本还没跑起来就失败了（它不会写进度文件）
+    private func fail(_ message: String) {
+        finish(UpdateProgress(state: .failed, step: 0, total: 5, title: "启动更新脚本", message: message))
+    }
+
     private func launch(_ script: String, args: [String]) {
-        let logPath = Target.logDir + "/update.log"
-        // 目录不在时 shell 的 >> 重定向直接失败，更新脚本根本跑不起来
         try? FileManager.default.createDirectory(atPath: Target.logDir, withIntermediateDirectories: true)
-        log.log(.info, "开始更新，服务与本应用会重启", detail: "日志: \(logPath)")
+        if !FileManager.default.fileExists(atPath: Self.logPath) {
+            FileManager.default.createFile(atPath: Self.logPath, contents: nil)
+        }
+        guard let out = FileHandle(forWritingAtPath: Self.logPath) else {
+            fail("无法写更新日志 \(Self.logPath)")
+            return
+        }
+        out.seekToEndOfFile()
+        log.log(.info, "开始更新，服务与本应用会重启", detail: "日志: \(Self.logPath)")
 
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "nohup /bin/bash \"$0\" \"$2\" >>\"$1\" 2>&1 &",
-                       script, logPath, args.first ?? ""]
+        p.executableURL = URL(fileURLWithPath: "/bin/bash")
+        p.arguments = [script] + args
+        p.standardInput = FileHandle.nullDevice
+        p.standardOutput = out
+        p.standardError = out
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         p.environment = env
+        // 本应用还在时脚本就退出了：结果多半已写进进度文件；没写（被杀、崩溃）就按失败算
+        p.terminationHandler = { proc in
+            let code = proc.terminationStatus
+            Task { @MainActor [weak self] in self?.scriptExited(code) }
+        }
         do {
             try p.run()
+            startPolling()
         } catch {
-            updating = false
-            self.error = "无法启动更新脚本：\(error.localizedDescription)"
-            log.log(.error, self.error!)
+            fail("无法启动更新脚本：\(error.localizedDescription)")
+        }
+        try? out.close()
+    }
+
+    private func scriptExited(_ code: Int32) {
+        guard updating else { return }
+        if let p = UpdateProgress.read(), p.state != .running, p.time >= launchedAt.addingTimeInterval(-1) {
+            finish(p)
+        } else {
+            finish(UpdateProgress(state: .failed, step: progress?.step ?? 0, total: 5,
+                                  title: progress?.title ?? "",
+                                  message: "更新脚本意外退出（退出码 \(code)），详情见日志"))
         }
     }
 }

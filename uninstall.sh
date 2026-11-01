@@ -10,8 +10,8 @@ PURGE=0
 printf "${BOLD}▸ 停止服务${NC}\n"
 launchctl unload "$PLIST_PATH" 2>/dev/null && printf "  ${GREEN}✓${NC} LaunchAgent 已卸载\n" \
     || printf "  ${DIM}服务未在运行${NC}\n"
-pkill -f "^/Applications/Axis Model.app/Contents/MacOS/" 2>/dev/null && printf "  ${GREEN}✓${NC} 菜单栏应用已退出\n" || true
-pkill -f "/QwenToggle.app/Contents/MacOS/" 2>/dev/null || true     # 旧版名字
+# 按进程名找：从哪个位置启动的（含旧版名字 QwenToggle.app）都一并退出
+pkill -x QwenToggle 2>/dev/null && printf "  ${GREEN}✓${NC} 菜单栏应用已退出\n" || true
 rm -f "$PLIST_PATH"
 
 printf "${BOLD}▸ 移除应用${NC}\n"

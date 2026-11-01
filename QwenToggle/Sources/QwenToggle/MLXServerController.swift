@@ -441,8 +441,13 @@ final class MLXServerController: ObservableObject {
             // （崩溃、被 launchd 重新拉起）。服务还应答着（待命时加载模型，新服务可能
             // 报 startup）不算中断
             if wasUp && !health.reachable {
-                log.log(.warn, "服务连接中断", detail: "正在重启或已停止，恢复后会自动接上")
-                Notifier.post("Axis Model 连接中断", "服务已退出或正在重启，恢复后会自动接上")
+                // 更新脚本重启服务是预期之内的，面板上的更新进度已经说明，不再弹通知
+                if UpdateProgress.read()?.alive == true {
+                    log.log(.info, "更新中：推理服务重启")
+                } else {
+                    log.log(.warn, "服务连接中断", detail: "正在重启或已停止，恢复后会自动接上")
+                    Notifier.post("Axis Model 连接中断", "服务已退出或正在重启，恢复后会自动接上")
+                }
             }
         case .switching:
             if externalSwitch { log.log(.info, "正在切换模型 → \(loadingModel)") }
