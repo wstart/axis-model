@@ -6,6 +6,9 @@ dsh 是 DeepSeek 的智能体框架，自带浏览器界面。这里把它的 we
 
   - 私有安装：install-dsh.sh 把固定版本的 Node 与 dsh 装进 runtime 目录，DSH_HOME 也在
     里面，与机器上原有的 dsh、~/.dsh 互不相干
+  - Axis 品牌、只用本机模型：都在 dsh-axis/ 里，不改 dsh 的安装文件。那里的组合包换掉官方
+    品牌（每次启动前链进 profile）；lock.patch.yml 排在所有配置层之后，模型只剩经本服务调的
+    本机模型，DeepSeek 官方 API、账号、联网搜索、反馈与遥测都关掉
   - 登录：dsh 每次启动生成新令牌，带在它打印的网址里；浏览器用它换一个 30 天有效、dsh
     重启后仍认的 Cookie。令牌只写进仅本用户可读的文件，由菜单栏带着它打开网页，不经 HTTP
     给出：本机其他账户也连得上 :1234，而 dsh 能在这台机器上执行命令
@@ -26,38 +29,15 @@ from typing import Any
 PROFILE = "axis"
 # 每次启动 dsh 时重写的覆盖层，排在 profile 自己的配置之后
 OVERLAY = "axis.patch.yml"
+# Axis 的组合包（品牌）与只用本机模型的锁定补丁，随本服务的代码走
+BUNDLE = Path(__file__).resolve().parent / "dsh-axis"
+BUNDLE_NAME = "@axis-model/dsh-axis"
+LOCK = BUNDLE / "lock.patch.yml"
 # 多久没打印就绪网址算启动失败；RESTART_WINDOW 秒内最多自动重启 RESTART_LIMIT 次
 START_TIMEOUT = 120
 RESTART_WINDOW, RESTART_LIMIT = 600, 3
 WATCH_INTERVAL = 5
 INSTALL_HINT = "网页界面（dsh）没有装好：在仓库目录重新运行 ./install.sh"
-
-# 新建 profile 时写进它的 cordis.patch.yml。dsh「设置 → 模型」里的修改也存在这份文件里，
-# 所以只在新建时写，之后不覆盖
-PROFILE_PATCH = """\
-# Axis Model 新建本 profile 时写入：经 Axis 服务调本机模型，设为新会话的默认模型。
-# dsh「设置 → 模型」里的修改也存在这里。删掉整个 profile 目录，Axis 下次启动时按默认重建。
-- id: llm-pi-ai
-  config:
-    providers:
-      axis:
-        displayName: Axis 本地模型
-        api: anthropic-messages
-        baseURL: http://127.0.0.1:{port}
-        # Axis 服务不校验凭据，但适配器要求有值：Axis 启动 dsh 时把这个变量设成 local
-        apiKeyEnv: AXIS_API_KEY
-        models:
-          - id: axis_model
-            name: Axis 本地模型
-            contextWindow: 262144
-            maxTokens: 32768
-            # 当前模型不能看图时，Axis 服务把图片换成文字占位，不会报错
-            input: [text, image]
-- id: agent-default-model
-  config:
-    provider: axis
-    model: axis_model
-"""
 
 
 class DshError(RuntimeError):
@@ -96,12 +76,14 @@ class Dsh:
 
     def _env(self) -> dict[str, str]:
         return dict(os.environ, DSH_HOME=str(self.home), AXIS_API_KEY="local",
+                    # lock.patch.yml 里模型地址取这个变量：dsh 经本服务调本机模型
+                    AXIS_MODEL_URL=f"http://127.0.0.1:{self.public_port}",
                     # 本机私用：不向 DeepSeek 回传遥测（dsh 默认在用户提交反馈时回传）
                     DSH_TELEMETRY_DISABLED="1",
                     PATH=f"{self.node.parent}{os.pathsep}{os.environ.get('PATH', '')}")
 
     def _prepare(self) -> list[str]:
-        """建好 profile、写好覆盖层，返回启动命令。"""
+        """建好 profile、链上组合包、写好覆盖层，返回启动命令。"""
         self.home.mkdir(parents=True, exist_ok=True)
         prof = self.home / "profiles" / PROFILE
         if not (prof / "package.json").exists():
@@ -112,8 +94,8 @@ class Dsh:
                                capture_output=True, text=True, timeout=START_TIMEOUT)
             if r.returncode or not (prof / "package.json").exists():
                 raise DshError(f"新建 dsh profile 失败：{(r.stderr or r.stdout).strip()[-300:]}")
-            (prof / "cordis.patch.yml").write_text(PROFILE_PATCH.format(port=self.public_port))
-            print(f"[dsh] 新建 profile {PROFILE}，默认模型设为本机模型", flush=True)
+            print(f"[dsh] 新建 profile {PROFILE}", flush=True)
+        self._link_bundle(prof)
         cmd = [str(self.node), str(self.script), "--profile", PROFILE]
         if self.sessions:
             self.sessions.mkdir(parents=True, exist_ok=True)
@@ -122,12 +104,35 @@ class Dsh:
                 "- id: session-persistence-jsonl\n  config:\n"
                 f"    root: {json.dumps(str(self.sessions), ensure_ascii=False)}\n")
             cmd += ["--patch", str(self.home / OVERLAY)]
+        # 锁定补丁放在最后：网页上的设置存在 profile 里，盖不过它
+        cmd += ["--patch", str(LOCK)]
         return cmd + [
             "--no-open", "--host", "127.0.0.1", "--port", str(self.port),
             # 浏览器经本服务访问：打印的登录网址指向本服务，来源校验认本服务的端口
             "--public-url", f"http://127.0.0.1:{self.public_port}/",
             "--trusted-host", f"127.0.0.1:{self.public_port}",
             "--trusted-host", f"localhost:{self.public_port}"]
+
+    def _link_bundle(self, prof: Path):
+        """把 Axis 组合包链进 profile：node_modules 里的符号链接、link: 依赖（之后 dsh 的插件
+        页用 pnpm 装别的插件时保留它）、组合包列表。每次启动核对一遍，只补缺的、改不对的：
+        已有 profile 也会加上，仓库换了位置链接跟着改，用户自己装的插件不动。"""
+        link = prof / "node_modules" / BUNDLE_NAME
+        if not link.is_symlink() or os.readlink(link) != str(BUNDLE):
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if link.is_symlink():
+                link.unlink()
+            link.symlink_to(BUNDLE, target_is_directory=True)
+        path = prof / "package.json"
+        manifest = json.loads(path.read_text())
+        deps = manifest.setdefault("dependencies", {})
+        bundles = manifest.setdefault("dsh", {}).setdefault("profile", {}).setdefault("bundles", [])
+        if deps.get(BUNDLE_NAME) != f"link:{BUNDLE}" or BUNDLE_NAME not in bundles:
+            deps[BUNDLE_NAME] = f"link:{BUNDLE}"
+            if BUNDLE_NAME not in bundles:
+                bundles.append(BUNDLE_NAME)
+            # 与 dsh 自己写这份文件的格式相同：两格缩进，末尾换行
+            path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
 
     def start(self):
         """起子进程，不等就绪：打印出登录网址时 _pump 把状态置为 running。"""
@@ -144,7 +149,8 @@ class Dsh:
             self.proc = subprocess.Popen(cmd, env=self._env(), cwd=str(Path.home()),
                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                          stderr=subprocess.STDOUT, text=True)
-        except (DshError, OSError, subprocess.SubprocessError) as e:
+        # ValueError：profile 的 package.json 被手改坏了，读不出来
+        except (DshError, OSError, ValueError, subprocess.SubprocessError) as e:
             self.state, self.error = "failed", str(e)
             print(f"[dsh] 启动失败：{e}", flush=True)
             return

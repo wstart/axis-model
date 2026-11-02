@@ -1,0 +1,8 @@
+# Axis Model 组合包：排在 dsh-web-app 之后。只管品牌：用本包的浏览器插件顶替官方品牌行，
+# 侧栏与首屏的标志换成 Axis。只用本机模型的限制在 lock.patch.yml，那份排在所有层之后。
+- id: ui-brand-official
+  disabled: true
+
+- insert:
+    - id: ui-brand-axis
+      name: '@axis-model/dsh-axis'

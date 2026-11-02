@@ -1,7 +1,8 @@
 # Axis Model
 
 在 Apple Silicon 上跑本地大模型，给 Claude Code、dsh 和其他 OpenAI 兼容客户端
-当后端；浏览器打开 `http://127.0.0.1:1234` 就是 DeepSeek Harness（dsh）的智能体界面。
+当后端；浏览器打开 `http://127.0.0.1:1234` 就是 Axis 的智能体网页界面（基于 DeepSeek
+Harness，即 dsh，换成 Axis 品牌、只用本机模型）。
 
 推理引擎用 [splash](https://github.com/incoai/splash)（DFlash2 推测解码 + 专用
 Metal 内核 + 前缀缓存），外面一层服务负责固定端口与模型名、模型下载与切换、
@@ -67,8 +68,8 @@ splash 给每个模型家族配了一个专门训练的 DFlash2 草稿模型（1
 - 推理由 splash 子进程完成，随服务启停；Anthropic Messages、OpenAI Chat
   Completions、OpenAI Responses 三种协议共用一套缓存，前缀缓存落盘、重启后接上
 - 网页界面也在 :1234 上：浏览器打开 `http://127.0.0.1:1234` 就是 dsh（智能体对话、
-  工具调用、读写文件、会话历史），默认用本机模型；自带固定版本的 Node 与 dsh，
-  不依赖机器上原有的 dsh（见「网页界面」）
+  工具调用、读写文件、会话历史），Axis 品牌，只用本机模型，不接任何外部大模型 API；
+  自带固定版本的 Node 与 dsh，不依赖机器上原有的 dsh（见「网页界面」）
 - 任何 model 名都接受（Claude Code 后台任务会用 haiku 之类的名字），统一路由到当前模型
 - 支持 MLX 与 GGUF 两种格式；GGUF 仓库里有多个量化版本时只下选中的那个
 - 模型切换不重启服务，切换失败自动回到原来的模型；缺配套草稿模型时自动下载，
@@ -201,9 +202,9 @@ claude
 
 ## 网页界面
 
-点菜单栏的「网页」按钮，默认浏览器打开 `http://127.0.0.1:1234`，就是
-[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（dsh）的界面：
-智能体对话、执行命令、读写文件、会话历史，默认模型是「Axis 本地模型」（经 :1234
+点菜单栏的「网页」按钮，默认浏览器打开 `http://127.0.0.1:1234`，就是基于
+[DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)（dsh）的 Axis 网页界面：
+智能体对话、执行命令、读写文件、会话历史。模型只有「Axis 本地模型」（经 :1234
 调当前加载的模型，菜单栏换模型后它跟着换）。
 
 - **登录**：dsh 每次启动生成新的登录令牌。「网页」按钮带着令牌打开，浏览器换到一个
@@ -218,10 +219,17 @@ claude
 - **重新安装**：网页界面没启用（服务配置是旧版）、没装好或反复起不来时，浏览器里那页
   说明下面有「运行 ./install.sh 重新安装」按钮，点了就在后台跑 install.sh 并显示输出，
   不用开终端。install.sh 另开会话运行，中途重启服务也不会被一起停掉
-- **配置**：第一次启动时用 dsh 的 web 模板新建 profile `axis`，写入本机模型并设为默认。
-  dsh「设置 → 模型」里的修改也存在这份 `cordis.patch.yml` 里，Axis 之后不再覆盖；
-  想恢复默认就删掉 `home/profiles/axis`，下次启动重建
-- **遥测**：启动 dsh 时设了 `DSH_TELEMETRY_DISABLED=1`，不向 DeepSeek 回传任何数据
+- **配置**：第一次启动时用 dsh 的 web 模板新建 profile `axis`。网页上的设置存在它的
+  `cordis.patch.yml` 里，Axis 不覆盖；想恢复默认就删掉 `home/profiles/axis`，下次启动重建
+- **Axis 品牌**：`mlx_server/dsh-axis/` 是一个 dsh 组合包，每次启动 dsh 前链进 profile
+  （插件页「已安装插件」里能看到它）。它占 dsh 留给品牌的插槽，侧栏与首屏换成 Axis 的
+  标志，页面标题与标签图标是 Axis Model。不改 dsh 的安装文件
+- **只用本机模型**：`mlx_server/dsh-axis/lock.patch.yml` 排在所有配置层之后，网页上改不掉：
+  模型提供方只有经 :1234 的本机模型（网页上加的外部 API 不生效，「设置 → 模型」页也去掉了），
+  DeepSeek 官方 API 与账号登录、DeepSeek 联网搜索、反馈都关掉。模型的 `web_search`
+  工具还在，调用时报搜索提供方未注册；直接抓网页的 `web_fetch` 照常可用
+- **遥测**：锁定补丁关掉了遥测，启动 dsh 时也设了 `DSH_TELEMETRY_DISABLED=1`，
+  不向 DeepSeek 回传任何数据
 
 日志与记录都在 `~/.axis_log`：
 

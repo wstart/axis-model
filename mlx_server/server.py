@@ -21,6 +21,7 @@ splash 负责推理本身（DFlash2 推测解码、前缀缓存、Anthropic / Op
   POST /config             修改采样参数
   GET  /health             存活探测
   POST /install            在后台跑仓库的 install.sh（见 installer.py）；GET /install 看进度
+  GET  /favicon.svg 等     网页界面的标签图标与 manifest：Axis 的，不转给 dsh
   其他路径                  网页界面（dsh，见 dsh_backend.py）：页面、/api 与 WebSocket
                            原样转给它
 """
@@ -101,9 +102,12 @@ WEB: dsh_backend.Dsh | None = None
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 # splash 存下的 Responses 结果（previous_response_id 接着用的那些）
 RESPONSE_ID = re.compile(r"/v1/responses/[\w-]+")
+# 网页界面的标签图标与 manifest 由本服务给 Axis 的版本（dsh-axis/public/），dsh 的是 DeepSeek 的
+BRAND_FILES = {"/favicon.svg": "image/svg+xml", "/favicon-dark.svg": "image/svg+xml",
+               "/manifest.webmanifest": "application/manifest+json"}
 # 本服务自己的路径；其余都是网页界面（dsh）的。/v1/ 下没有的路径仍回接口格式的 404
 OWN_PATHS = ("/health", "/models", "/api/v0/models", "/stats", "/models/available",
-             "/config", "/contexts", "/chat/completions", "/install")
+             "/config", "/contexts", "/chat/completions", "/install", *BRAND_FILES)
 OWN_PREFIXES = ("/v1/", "/hub/", "/contexts/", "/model/")
 # 逐跳的头：只管本服务与对端这一段连接，不转给另一头
 HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te",
@@ -320,6 +324,13 @@ class Handler(BaseHTTPRequestHandler):
             self._json(ENGINE.cfg.as_dict())
         elif path == "/install":
             self._json(installer.status())
+        elif path in BRAND_FILES:
+            data = (dsh_backend.BUNDLE / "public" / path[1:]).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", BRAND_FILES[path])
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
         elif path == "/contexts":
             self._json({"contexts": ENGINE.stats.recent_contexts()})
         elif path.startswith("/contexts/"):
@@ -498,11 +509,13 @@ class Handler(BaseHTTPRequestHandler):
         if (self.headers.get("Upgrade") or "").lower() == "websocket":
             self._web_tunnel()
             return
+        # 页面要换标题（见下），不让 dsh 压缩：首页不到 1 KB，资源与接口照常压缩
+        page = "text/html" in (self.headers.get("Accept") or "")
         conn = http.client.HTTPConnection("127.0.0.1", WEB.port)
         try:
             conn.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
             for k, v in self.headers.items():
-                if k.lower() not in HOP_HEADERS:
+                if k.lower() not in HOP_HEADERS and not (page and k.lower() == "accept-encoding"):
                     conn.putheader(k, v)
             conn.endheaders()
             left = int(self.headers.get("Content-Length") or 0)
@@ -525,11 +538,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._page(401, "需要登录", "点菜单栏 Axis Model 的「网页」按钮，它会带着登录"
                            "令牌打开本页。每个浏览器登录一次，30 天内有效。")
                 return
+            html_page = None
+            if (self.command == "GET" and resp.status == 200 and not resp.getheader("Content-Encoding")
+                    and (resp.getheader("Content-Type") or "").startswith("text/html")):
+                # 首页标题 dsh 写的是 DeepSeek Harness。页面加载后 Axis 的插件也会改，这里先改好，
+                # 免得标签上先闪一下
+                html_page = resp.read().replace(b"<title>DeepSeek Harness</title>",
+                                                b"<title>Axis Model</title>")
             # 状态行之后的头全部照搬 dsh 的（含 Date），这里不再加自己的
             self.send_response_only(resp.status, resp.reason)
             for k, v in resp.getheaders():
-                if k.lower() not in HOP_HEADERS:
+                if k.lower() not in HOP_HEADERS and not (
+                        html_page is not None and k.lower() == "content-length"):
                     self.send_header(k, v)
+            if html_page is not None:
+                self.send_header("Content-Length", str(len(html_page)))
+                self.end_headers()
+                self.wfile.write(html_page)
+                return
             has_body = self.command != "HEAD" and resp.status not in (204, 304)
             chunked = has_body and resp.getheader("Content-Length") is None
             if chunked:

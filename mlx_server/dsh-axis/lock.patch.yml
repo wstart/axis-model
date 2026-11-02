@@ -1,0 +1,77 @@
+# 只用本机模型：Axis 启动 dsh 时以 --patch 传入，排在 profile 自己的配置（cordis.patch.yml，
+# 网页上的设置都存在那里）之后，所以网页上改不掉。不随 profile 存，改这份文件后重启服务生效。
+
+# ── 模型：只有经 Axis 服务调的本机模型 ─────────────────────────────────────────
+# 整段替换 profile 里的模型提供方：网页上加的外部 API 不生效。地址里的端口随 Axis 服务，
+# 由 Axis 启动 dsh 时放进 AXIS_MODEL_URL
+- id: llm-pi-ai
+  config:
+    providers:
+      axis:
+        displayName: Axis 本地模型
+        api: anthropic-messages
+        baseURL: !!js process.env.AXIS_MODEL_URL
+        # Axis 服务不校验凭据，但适配器要求有值：Axis 启动 dsh 时把这个变量设成 local
+        apiKeyEnv: AXIS_API_KEY
+        models:
+          - id: axis_model
+            name: Axis 本地模型
+            contextWindow: 262144
+            maxTokens: 32768
+            # 当前模型不能看图时，Axis 服务把图片换成文字占位，不会报错
+            input: [text, image]
+
+- id: agent-default-model
+  config:
+    provider: axis
+    model: axis_model
+
+# 「设置 → 模型」页：只剩一个固定的本机模型，添加外部提供方的入口一并去掉
+- id: ui-settings-models
+  disabled: true
+
+# ── DeepSeek 官方模型 API（密钥与账号两种接入）及只为它服务的请求扩展 ──────────
+- id: llm-deepseek
+  disabled: true
+- id: llm-deepseek-account
+  disabled: true
+- id: deepseek-llm-api-extensions
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: session-log-deepseek
+  disabled: true
+- id: ui-settings-session-log
+  disabled: true
+- id: ui-deepseek-model-label-1017
+  disabled: true
+
+# ── DeepSeek 账号登录 ─────────────────────────────────────────────────────────
+- id: deepseek-account
+  disabled: true
+- id: account-controller
+  disabled: true
+- id: ui-settings-account
+  disabled: true
+
+# ── DeepSeek 联网搜索（走 DeepSeek 的 API）。直接抓网页的 web_fetch 不受影响 ────
+- id: web-search-deepseek
+  disabled: true
+- id: web-deepseek-api
+  disabled: true
+- id: ui-settings-web-search
+  disabled: true
+
+# ── 反馈与遥测：都发往 DeepSeek ───────────────────────────────────────────────
+- id: message-feedback
+  disabled: true
+- id: ui-message-feedback
+  disabled: true
+- id: command-feedback
+  disabled: true
+- id: session-telemetry-otel
+  disabled: true
+
+# 告诉模型「DeepSeek Harness 的源码在哪」的开发者提示，对 Axis 没用
+- id: harness-dev-context
+  disabled: true

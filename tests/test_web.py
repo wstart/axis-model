@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import re
 import socket
 import stat
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -28,6 +31,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 args, home = sys.argv[1:], os.environ["DSH_HOME"]
 with open(os.path.join(home, "calls.jsonl"), "a") as f:
     f.write(json.dumps({"argv": args, "key": os.environ.get("AXIS_API_KEY"),
+                        "model_url": os.environ.get("AXIS_MODEL_URL"),
                         "telemetry": os.environ.get("DSH_TELEMETRY_DISABLED")}) + "\n")
 if "--from-default-profile" in args:
     prof = os.path.join(home, "profiles", args[args.index("--profile") + 1])
@@ -65,7 +69,7 @@ class H(BaseHTTPRequestHandler):
         self._send(200, json.dumps({
             "method": self.command, "path": self.path, "host": self.headers.get("Host"),
             "cookie": self.headers.get("Cookie"), "ctype": self.headers.get("Content-Type"),
-            "body": body.decode()}).encode())
+            "enc": self.headers.get("Accept-Encoding"), "body": body.decode()}).encode())
 
     def do_GET(self):
         if self.headers.get("Upgrade", "").lower() == "websocket":
@@ -84,6 +88,10 @@ class H(BaseHTTPRequestHandler):
                                                 ("Set-Cookie", "b=2; HttpOnly")])
         elif "a=1" not in (self.headers.get("Cookie") or ""):
             self._send(401, b"dsh web authentication required", "text/plain")
+        elif self.path == "/":
+            enc = self.headers.get("Accept-Encoding") or "none"
+            self._send(200, ("<!doctype html><title>DeepSeek Harness</title><p>" + enc).encode(),
+                       "text/html")
         elif self.path == "/stream":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -183,32 +191,31 @@ def call(port: int, method: str, path: str, body: bytes | None = None,
 # ---------- 子进程 ----------
 
 def test_start_builds_profile_and_writes_login_file(make_dsh, capsys):
-    """首次启动用 dsh 的 web 模板建 profile 并写入本机模型配置；就绪后登录网址只进
-    仅本用户可读的文件，不进日志。"""
+    """首次启动用 dsh 的 web 模板建 profile；模型配置在锁定补丁里，排在最后一层，地址经
+    AXIS_MODEL_URL 指向本服务。就绪后登录网址只进仅本用户可读的文件，不进日志。"""
     d = make_dsh(4321)
     d.start()
     wait_state(d, "running")
     assert d.login_file.read_text().strip() == "http://127.0.0.1:4321/?token=tok"
     assert stat.S_IMODE(d.login_file.stat().st_mode) == 0o600
-    patch = (d.home / "profiles" / "axis" / "cordis.patch.yml").read_text()
-    assert "baseURL: http://127.0.0.1:4321" in patch and "id: axis_model" in patch
-    assert "provider: axis" in patch and "input: [text, image]" in patch
     overlay = (d.home / dsh_backend.OVERLAY).read_text()
     assert json.dumps(str(d.sessions)) in overlay and d.sessions.is_dir()
     build, run = calls(d)
     assert "--from-default-profile" in build["argv"]
     argv = run["argv"]
-    assert argv[argv.index("--patch") + 1] == str(d.home / dsh_backend.OVERLAY)
+    patches = [argv[i + 1] for i, a in enumerate(argv) if a == "--patch"]
+    assert patches == [str(d.home / dsh_backend.OVERLAY), str(dsh_backend.LOCK)]
     assert argv[argv.index("--port") + 1] == str(d.port) and "--no-open" in argv
     assert argv[argv.index("--public-url") + 1] == "http://127.0.0.1:4321/"
     assert "127.0.0.1:4321" in argv and "localhost:4321" in argv
-    assert (run["key"], run["telemetry"]) == ("local", "1")
+    assert (run["key"], run["model_url"], run["telemetry"]) == (
+        "local", "http://127.0.0.1:4321", "1")
     out = capsys.readouterr().out
     assert "token=tok" not in out and "网页界面就绪" in out
 
 
 def test_existing_profile_is_left_alone(make_dsh):
-    """用户在 dsh「设置 → 模型」里改过的配置存在 profile 里，重启时不覆盖。"""
+    """网页上的设置存在 profile 的 cordis.patch.yml 里，重启时不覆盖。"""
     d = make_dsh(4321, sessions=False)
     prof = d.home / "profiles" / "axis"
     prof.mkdir(parents=True)
@@ -218,7 +225,44 @@ def test_existing_profile_is_left_alone(make_dsh):
     wait_state(d, "running")
     assert (prof / "cordis.patch.yml").read_text() == "# user edit\n"
     (run,) = calls(d)
-    assert "--patch" not in run["argv"] and "--from-default-profile" not in run["argv"]
+    assert "--from-default-profile" not in run["argv"]
+    assert [a for a in run["argv"] if a.endswith(".yml")] == [str(dsh_backend.LOCK)]
+
+
+def test_bundle_is_linked_into_profile(make_dsh):
+    """Axis 组合包每次启动都核对：已有 profile 补上链接、link: 依赖与组合包列表，用户自己
+    装的插件原样保留，不重复添加；链接指向旧位置（仓库挪过）时改指现在的。"""
+    d = make_dsh(4321, sessions=False)
+    prof = d.home / "profiles" / "axis"
+    (prof / "node_modules" / "@axis-model").mkdir(parents=True)
+    link = prof / "node_modules" / dsh_backend.BUNDLE_NAME
+    link.symlink_to("/old/checkout/mlx_server/dsh-axis")
+    (prof / "package.json").write_text(json.dumps({
+        "name": "dsh-profile-axis", "dependencies": {"user-plugin": "^1.0.0"},
+        "dsh": {"profile": {"bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app",
+                                        "user-plugin"]}}}))
+    for _ in range(2):
+        d.start()
+        wait_state(d, "running")
+        d.stop()
+        assert os.readlink(link) == str(dsh_backend.BUNDLE)
+        manifest = json.loads((prof / "package.json").read_text())
+        assert manifest["dependencies"] == {"user-plugin": "^1.0.0",
+                                            dsh_backend.BUNDLE_NAME: f"link:{dsh_backend.BUNDLE}"}
+        assert manifest["dsh"]["profile"]["bundles"] == [
+            "@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "user-plugin",
+            dsh_backend.BUNDLE_NAME]
+
+
+def test_new_profile_gets_bundle(make_dsh):
+    """新建的 profile（dsh 模板写出的 package.json）同样链上组合包。"""
+    d = make_dsh(4321, sessions=False)
+    d.start()
+    wait_state(d, "running")
+    prof = d.home / "profiles" / "axis"
+    assert (prof / "node_modules" / dsh_backend.BUNDLE_NAME).resolve() == dsh_backend.BUNDLE
+    assert json.loads((prof / "package.json").read_text())["dsh"]["profile"]["bundles"] == [
+        dsh_backend.BUNDLE_NAME]
 
 
 def test_stop_kills_process_and_removes_login_file(make_dsh):
@@ -311,6 +355,28 @@ def test_streamed_response_passes_through(web):
     assert code == 200 and out == b"one two three"
 
 
+def test_page_title_is_axis(web):
+    """首页标题换成 Axis Model；为此页面请求不让 dsh 压缩，别的请求照常带 Accept-Encoding。"""
+    port, _ = web
+    code, r, out = call(port, "GET", "/", headers={"Cookie": "a=1", "Accept": "text/html",
+                                                    "Accept-Encoding": "gzip, br"})
+    assert code == 200 and out == b"<!doctype html><title>Axis Model</title><p>none"
+    assert int(r.getheader("Content-Length")) == len(out)
+    code, _, out = call(port, "GET", "/assets/x.js", headers={"Cookie": "a=1",
+                                                               "Accept-Encoding": "gzip"})
+    assert code == 200 and json.loads(out)["enc"] == "gzip"
+
+
+def test_brand_files_are_axis(serve, fake_splash):
+    """标签图标与 manifest 由本服务给 Axis 的，网页界面没起来时也一样。"""
+    port = serve(make_backend(fake_splash.port))
+    for path, ctype in server.BRAND_FILES.items():
+        code, r, out = call(port, "GET", path)
+        assert code == 200 and r.getheader("Content-Type") == ctype, path
+        assert out == (dsh_backend.BUNDLE / "public" / path[1:]).read_bytes()
+    assert json.loads(call(port, "GET", "/manifest.webmanifest")[2])["name"] == "Axis Model"
+
+
 def test_head_and_delete_go_to_dsh(web):
     port, _ = web
     code, r, out = call(port, "HEAD", "/assets/x.js", headers={"Cookie": "a=1"})
@@ -357,3 +423,49 @@ def test_pages_when_dsh_is_not_running(serve, fake_splash, make_dsh, monkeypatch
     assert code == 503 and "正在启动" in out.decode()
     code, _, out = call(port, "GET", "/api/x")
     assert code == 503 and "网页界面没有在运行" in json.loads(out)["error"]["message"]
+
+
+# ---------- 真 dsh ----------
+
+REAL_RUNTIME = Path.home() / "Library" / "Application Support" / "AxisModel" / "dsh"
+# 模拟在网页上加了一个外部 API，又把 DeepSeek 官方 API 打开：这些都存在 profile 里
+OUTSIDE = """\
+- id: llm-pi-ai
+  config:
+    providers:
+      outside:
+        displayName: 外部
+        api: openai-completions
+        baseURL: https://api.example.com/v1
+        apiKeyEnv: OUTSIDE_KEY
+        models:
+          - id: gpt-x
+            name: 外部模型
+            contextWindow: 8000
+            maxTokens: 1000
+            input: [text]
+- id: llm-deepseek
+  disabled: false
+"""
+
+
+@pytest.mark.skipif(not (REAL_RUNTIME / "pkg").is_dir(), reason="没装 dsh（./install.sh 会装）")
+def test_lock_holds_with_real_dsh(tmp_path):
+    """用装好的真 dsh 合成配置（只打印，不起服务，home 在临时目录）：锁定补丁每一行都命中、
+    都关掉；profile 里加的外部 API、重新打开的官方 API 都盖不过它；官方品牌换成 Axis 的。"""
+    d = dsh_backend.Dsh(REAL_RUNTIME, free_port(), 4321, None, tmp_path / "login.url")
+    d.home = tmp_path / "home"
+    cmd = d._prepare()
+    (d.home / "profiles" / "axis" / "cordis.patch.yml").write_text(OUTSIDE)
+    r = subprocess.run(cmd[:cmd.index("--no-open")] + ["--dump-config"], env=d._env(),
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr
+    assert "not found" not in r.stderr, r.stderr          # 补丁里的 id 在 dsh 里都存在
+    rows = {b.split("\n", 1)[0]: b for b in re.split(r"(?m)^- id: ", r.stdout)[1:]}
+    locked = re.findall(r"(?m)^- id: (\S+)\n  disabled: true", dsh_backend.LOCK.read_text())
+    assert len(locked) == 19
+    for rid in [*locked, "ui-brand-official"]:
+        assert "\n  disabled: true" in rows[rid], rid
+    assert "outside" not in rows["llm-pi-ai"] and "process.env.AXIS_MODEL_URL" in rows["llm-pi-ai"]
+    assert "provider: axis" in rows["agent-default-model"]
+    assert "'@axis-model/dsh-axis'" in rows["ui-brand-axis"]
