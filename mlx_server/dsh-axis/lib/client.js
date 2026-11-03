@@ -5,11 +5,14 @@
 //     首屏标志自带名字
 //   - 页面标题：dsh 把「DeepSeek Harness」写死在布局插件里（会话标题后面也跟着它），
 //     在这里换成 Axis Model
+//   - 侧栏名字下面一行状态：当前模型、在读上下文还是在生成（取自 Axis 服务的 /health、/stats）
 window.__ModuleLoader__.load({
 	id: "@axis-model/dsh-axis",
 	factory: (require) => {
 		const { jsx, jsxs } = require("react/jsx-runtime");
+		const { useEffect, useState } = require("react");
 		const NAME = "Axis Model";
+		const POLL_MS = 2000;
 
 		/** 芯片里一个 A：与菜单栏的芯片图标同一意象。颜色随主题（currentColor）。 */
 		function AxisMark({ size = 24 }) {
@@ -25,10 +28,81 @@ window.__ModuleLoader__.load({
 			});
 		}
 
+		/**
+		 * 本机模型此刻的状态：轮询 Axis 服务的 /health 与 /stats（同源，本服务自己的接口）。
+		 * 标签页在后台时不轮询。返回 null 表示还没取到。
+		 */
+		function useAxisStatus() {
+			const [status, setStatus] = useState(null);
+			useEffect(() => {
+				let alive = true;
+				let timer;
+				const get = async (path) => (await fetch(path, { cache: "no-store" })).json();
+				const tick = async () => {
+					if (document.visibilityState === "visible") {
+						try {
+							const health = await get("/health");
+							const active = health.status === "ok" ? (await get("/stats")).active || [] : [];
+							if (alive) setStatus({ health, active });
+						} catch {
+							if (alive) setStatus({ health: null, active: [] });
+						}
+					}
+					if (alive) timer = setTimeout(tick, POLL_MS);
+				};
+				tick();
+				return () => {
+					alive = false;
+					clearTimeout(timer);
+				};
+			}, []);
+			return status;
+		}
+
+		// 颜色与菜单栏图标的约定一致：绿＝可用 · 橙＝加载中、待命 · 灰＝连不上
+		const GREEN = "var(--dsw-alias-state-success-primary, #22c55e)";
+		const ORANGE = "var(--dsw-alias-state-warn-primary, #f59e0b)";
+		const GRAY = "var(--dsw-alias-state-idle-primary, #9ca3af)";
+
+		/** 状态行的一句话：空闲时是模型名，读上下文时带进度，同时有几个请求（别的客户端的也算）就标出来。 */
+		function describe(status) {
+			const h = status.health;
+			if (!h) return { color: GRAY, text: "连不上 Axis 服务", title: "" };
+			if (h.status === "loading") return { color: ORANGE, text: "正在加载模型…", title: h.loading?.model || "" };
+			if (h.status !== "ok") return { color: ORANGE, text: "待命：没有加载模型", title: h.error || "" };
+			const reading = status.active.find((r) => r.phase === "prefill");
+			let text = h.model;
+			if (reading) text = `读取上下文 ${Math.floor(100 * reading.prompt_processed / Math.max(1, reading.prompt_tokens))}%`;
+			else if (status.active.length) text = "生成中";
+			if (status.active.length > 1) text += ` · ${status.active.length} 个请求`;
+			return { color: GREEN, text, title: h.model, busy: status.active.length > 0 };
+		}
+
 		function AxisName() {
-			return jsx("span", {
-				style: { fontSize: 17, fontWeight: 650, letterSpacing: "-0.01em", whiteSpace: "nowrap" },
-				children: NAME
+			const status = useAxisStatus();
+			const line = status && describe(status);
+			return jsxs("span", {
+				// 外面是个按钮，文字默认居中
+				style: { display: "flex", flexDirection: "column", alignItems: "flex-start", minWidth: 0,
+					lineHeight: 1.2, textAlign: "left" },
+				children: [
+					jsx("span", {
+						style: { fontSize: 17, fontWeight: 650, letterSpacing: "-0.01em", whiteSpace: "nowrap" },
+						children: NAME
+					}),
+					line && jsxs("span", {
+						"data-axis-status": "",
+						title: line.title,
+						style: { display: "flex", alignItems: "center", gap: 5, maxWidth: 176, fontSize: 11.5,
+							fontWeight: 400, color: "var(--dsw-alias-label-tertiary, #8a8f98)" },
+						children: [
+							jsx("span", { className: line.busy ? "axis-busy" : undefined,
+								style: { width: 6, height: 6, borderRadius: 3, flex: "none", background: line.color } }),
+							jsx("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" },
+								children: line.text })
+						]
+					})
+				]
 			});
 		}
 
@@ -41,8 +115,12 @@ window.__ModuleLoader__.load({
 			});
 		}
 
-		// 首屏标志所在的那一格后面紧跟着 dsh 的标语与「预览版」
-		const STYLE = "span:has([data-axis-hero]) + span { display: none !important; }";
+		// 首屏标志所在的那一格后面紧跟着 dsh 的标语与「预览版」；侧栏的品牌按钮只有一行高，
+		// 放开让状态行显示出来（外面那一行有 60px）；状态点在模型忙时闪
+		const STYLE = "span:has([data-axis-hero]) + span { display: none !important; }"
+			+ "button:has([data-axis-status]) { height: auto !important; overflow: visible !important; }"
+			+ "@keyframes axis-pulse { 50% { opacity: .35; } }"
+			+ ".axis-busy { animation: axis-pulse 1.2s ease-in-out infinite; }";
 
 		const inject = ["slots"];
 		function apply(ctx) {

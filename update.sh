@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Axis Model 更新：拉取 main → 检查推理引擎 splash 与网页界面 dsh → 重编译并重启菜单栏应用 → 重启服务。
+# Axis Model 更新：拉取 main → 检查推理引擎 splash 与网页界面 dsh → 重编译并重启菜单栏应用 →
+# 重启服务（这次更新动了服务端才重启）。
 # 菜单栏应用的「更新」按钮跑的就是这个脚本；手工 ./update.sh 效果相同。
 # 进度写在 ~/.axis_log/update-status（一行一个 key=value），应用据此显示第几步、失败原因。
 set -euo pipefail
@@ -132,14 +133,17 @@ if [[ "$CHIP" =~ Apple\ M[12]([^0-9]|$) ]] || ! ver_ge "$OS_VER" 26.4; then
     die "这台 Mac（${CHIP}，macOS ${OS_VER}）用不了新版：推理引擎 splash 需要 M3 及以上芯片、macOS 26.4+。服务没有重启"
 fi
 SPLASH_VER="$(splash_ver)"
+ENGINE_CHANGED=0
 if [[ -z "$SPLASH_VER" ]]; then
     command -v brew >/dev/null || die "需要 Homebrew 安装推理引擎 splash：https://brew.sh"
     dim "安装推理引擎 splash…"
     brew install -q incoai/tap/splash || die "splash 安装失败，在终端运行 brew install incoai/tap/splash 看报错"
+    ENGINE_CHANGED=1
 elif ! ver_ge "$SPLASH_VER" "$SPLASH_MIN"; then
     command -v brew >/dev/null || die "splash ${SPLASH_VER} 低于新版要求的 ${SPLASH_MIN}，需要 Homebrew 升级"
     dim "splash ${SPLASH_VER} 低于新版要求的 ${SPLASH_MIN}，升级中…"
     brew upgrade -q incoai/tap/splash || die "splash 升级失败，在终端运行 brew upgrade incoai/tap/splash 看报错"
+    ENGINE_CHANGED=1
 fi
 SPLASH_VER="$(splash_ver)"
 if [[ -z "$SPLASH_VER" ]] || ! ver_ge "$SPLASH_VER" "$SPLASH_MIN"; then
@@ -172,8 +176,15 @@ restart_app
 ok "菜单栏应用已重启"
 
 # ---------- 5. 重启服务 ----------
-say "重启推理服务（缓存先存盘，加载模型约 15–90 秒）"
-if [[ -f "$PLIST_PATH" ]]; then
+# 这次更新没动服务端（服务代码与网页界面 mlx_server/、dsh 的版本 install-dsh.sh、推理引擎）
+# 就不重启：重启会打断正在生成的请求，模型还要重新加载
+if (( ! FORCE && ! ENGINE_CHANGED )) && [[ "$BEFORE" != "$AFTER" ]] \
+        && git diff --quiet "$BEFORE" "$AFTER" -- mlx_server install-dsh.sh; then
+    say "推理服务"
+    SERVICE="这次没有服务端的改动，服务不重启"
+    ok "$SERVICE"
+elif [[ -f "$PLIST_PATH" ]]; then
+    say "重启推理服务（缓存先存盘，加载模型约 15–90 秒）"
     OLD_PID="$(launchctl list 2>/dev/null | awk -v l="$PLIST_LABEL" '$3 == l && $1 ~ /^[0-9]+$/ {print $1}' || true)"
     # kickstart -k 发 SIGTERM，服务会先把前缀缓存存盘再退出，起来后直接接上
     launchctl kickstart -k "gui/$(id -u)/$PLIST_LABEL" 2>/dev/null \
@@ -200,6 +211,7 @@ if [[ -f "$PLIST_PATH" ]]; then
                  warn "$SERVICE" ;;
     esac
 else
+    say "重启推理服务"
     SERVICE="未配置 LaunchAgent，服务没有重启；如需请运行 ./install.sh"
     warn "$SERVICE"
 fi

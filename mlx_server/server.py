@@ -121,14 +121,42 @@ def own(path: str) -> bool:
     return path in OWN_PATHS or path.startswith(OWN_PREFIXES)
 
 
+# 说明页（要登录、网页界面没在运行）的样子：Axis 的标志与配色，深色模式跟随系统
+AXIS_MARK = ("<svg width=22 height=22 viewBox='0 0 24 24' fill=none stroke=currentColor "
+             "stroke-width=1.8 stroke-linecap=round stroke-linejoin=round aria-hidden=true>"
+             "<rect x=5 y=5 width=14 height=14 rx=3 />"
+             "<path d='M9 2.5V5M15 2.5V5M9 19v2.5M15 19v2.5M2.5 9H5M2.5 15H5M19 9h2.5M19 15h2.5'/>"
+             "<path d='M9.6 15.5 12 8.5l2.4 7M10.4 13.2h3.2'/></svg>")
+PAGE_STYLE = """<style>
+:root { --bg: #f5f6f8; --card: #fff; --line: #e3e5e9; --ink: #1f2328; --muted: #656d76;
+        --btn: #1f2328; --btn-ink: #fff; color-scheme: light dark; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #111317; --card: #1b1e24; --line: #2c3038; --ink: #e6e8eb; --muted: #9aa1ab;
+          --btn: #e6e8eb; --btn-ink: #111317; }
+}
+body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--ink);
+       font: 15px/1.7 -apple-system, "PingFang SC", sans-serif; }
+main { box-sizing: border-box; max-width: 460px; margin: 14vh auto 0; padding: 28px 30px;
+       background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+@media (max-width: 500px) { main { margin: 8vh 16px 0; } }
+header { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 14px; }
+h1 { margin: 18px 0 6px; font-size: 19px; font-weight: 600; }
+p { margin: 0 0 12px; color: var(--muted); }
+button { font: inherit; font-size: 14px; padding: 6px 16px; border: 0; border-radius: 8px;
+         background: var(--btn); color: var(--btn-ink); cursor: pointer; }
+button:disabled { opacity: .45; cursor: default; }
+pre { white-space: pre-wrap; max-height: 40vh; overflow: auto; margin: 0;
+      font: 12px/1.5 ui-monospace, monospace; background: var(--bg); color: var(--ink);
+      border: 1px solid var(--line); padding: 10px; border-radius: 8px; }
+</style>"""
+
 # 网页界面没在运行的说明页上的「重新安装」：点了 POST /install，之后轮询 GET /install 显示
 # 输出。install.sh 中途会重启本服务，这期间请求失败是正常的，接着轮询；装完、网页界面
 # 起来后提示从菜单栏进入（登录令牌只给菜单栏，见 dsh_backend.py）
 INSTALL_PANEL = """
-<p><button id=ib style='font:inherit;padding:4px 14px'>运行 ./install.sh 重新安装</button>
-<span id=is style='margin-left:8px;color:#666'></span></p>
-<pre id=il style='display:none;white-space:pre-wrap;font:12px/1.5 ui-monospace,monospace;
-background:rgba(127,127,127,.12);padding:10px;border-radius:6px'></pre>
+<p><button id=ib>运行 ./install.sh 重新安装</button>
+<span id=is style='margin-left:10px'></span></p>
+<pre id=il style='display:none'></pre>
 <script>
 const ib = document.getElementById('ib'), is = document.getElementById('is'),
       il = document.getElementById('il');
@@ -477,9 +505,10 @@ class Handler(BaseHTTPRequestHandler):
     def _page(self, code: int, title: str, text: str, extra: str = ""):
         """给浏览器看的一页说明（网页界面没起来、要登录时）。extra 是附在后面的 HTML。"""
         data = ("<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-                f"<title>{html.escape(title)}</title><body style='font:15px/1.7 -apple-system,"
-                "sans-serif;max-width:36em;margin:12vh auto;padding:0 16px'>"
-                f"<h2>{html.escape(title)}</h2><p>{html.escape(text)}</p>{extra}").encode()
+                f"<title>{html.escape(title)} · Axis Model</title>"
+                "<link rel=icon href='/favicon.svg'>" + PAGE_STYLE +
+                f"<main><header>{AXIS_MARK} Axis Model</header>"
+                f"<h1>{html.escape(title)}</h1><p>{html.escape(text)}</p>{extra}</main>").encode()
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")

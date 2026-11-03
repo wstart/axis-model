@@ -121,3 +121,85 @@ def test_pulled_script_runs_the_rest(behind, tmp_path):
     p = progress(tmp_path)
     assert (p["state"], p["step"], p["title"]) == ("running", "1", "检查更新")
     assert int(p["pid"]) > 0
+
+
+# ---------- 拉取之后的步骤 ----------
+
+STUBS = {
+    "osascript": "exit 0",
+    "pkill": "exit 0",
+    "pgrep": "exit 1",
+    "open": "exit 0",
+    "sysctl": "echo 'Apple M3 Max'",
+    "sw_vers": "echo 26.4",
+    "defaults": "echo 1234",
+    "curl": """echo '{"status":"ok"}'""",
+    # 只记下 kickstart：list 什么都不打印，脚本就不等旧进程退出
+    "launchctl": '[ "$1" = kickstart ] && echo "$@" >> "$HOME/kickstart.txt"; exit 0',
+}
+
+
+@pytest.fixture
+def pulled(tmp_path) -> tuple[Path, Path, list[str]]:
+    """已拉到最新的仓库（真 update.sh，dsh 安装与编译换成空脚本），以及三个提交：
+    初始、只改 README、改服务端代码。HOME 指到临时目录，里面有带 --dsh 的服务配置。"""
+    repo = tmp_path / "repo"
+    (repo / "QwenToggle").mkdir(parents=True)
+    (repo / "mlx_server").mkdir()
+    shutil.copy2(ROOT / "update.sh", repo / "update.sh")
+    for f in ("install-dsh.sh", "QwenToggle/build.sh"):
+        (repo / f).write_text("#!/bin/sh\nexit 0\n")
+        (repo / f).chmod(0o755)
+    (repo / "README.md").write_text("v1\n")
+    (repo / "mlx_server" / "server.py").write_text("v1\n")
+    git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    revs = []
+    for change in (None, "README.md", "mlx_server/server.py"):
+        if change:
+            (repo / change).write_text("v2\n")
+        git(repo, "add", "-A")
+        git(repo, "commit", "-q", "-m", change or "init")
+        revs.append(git(repo, "rev-parse", "--short", "HEAD").strip())
+    home = tmp_path / "home"
+    agents = home / "Library" / "LaunchAgents"
+    agents.mkdir(parents=True)
+    (agents / "com.local.mlxserver.plist").write_text("<string>--dsh</string>\n")
+    stub = home / "stub-bin"
+    stub.mkdir()
+    for name, body in STUBS.items():
+        (stub / name).write_text(f"#!/bin/sh\n{body}\n")
+        (stub / name).chmod(0o755)
+    return repo, home, revs
+
+
+def run_continue(repo: Path, home: Path, before: str, after: str) -> subprocess.CompletedProcess:
+    env = dict(os.environ, HOME=str(home), PATH=f"{home / 'stub-bin'}:{os.environ['PATH']}",
+               AXIS_APP_DEST=str(home))
+    env.pop("AXIS_UPDATE_COPY", None)
+    return subprocess.run(["/bin/bash", str(repo / "update.sh"), "--continue", before, after, "1"],
+                          capture_output=True, text=True, env=env, timeout=120, cwd="/")
+
+
+needs_splash = pytest.mark.skipif(not Path("/opt/homebrew/opt/splash/libexec/engine/splash").exists(),
+                                  reason="第 2 步要真的 splash（brew install incoai/tap/splash）")
+
+
+@needs_splash
+def test_update_without_server_changes_keeps_service_running(pulled):
+    """这次只改了文档、菜单栏应用之类：不重启推理服务，正在生成的请求不被打断。"""
+    repo, home, (c1, c2, _) = pulled
+    r = run_continue(repo, home, c1, c2)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (home / "kickstart.txt").exists()
+    p = progress(home)
+    assert (p["state"], p["step"], p["total"]) == ("done", "5", "5")
+    assert "服务不重启" in p["message"]
+
+
+@needs_splash
+def test_update_with_server_changes_restarts_service(pulled):
+    repo, home, (_, c2, c3) = pulled
+    r = run_continue(repo, home, c2, c3)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "com.local.mlxserver" in (home / "kickstart.txt").read_text()
+    assert "服务已就绪" in progress(home)["message"]
