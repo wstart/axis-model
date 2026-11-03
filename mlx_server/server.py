@@ -112,6 +112,9 @@ BRAND_FILES = {path: ((dsh_backend.BUNDLE / "public" / path[1:]).read_bytes(), c
 OWN_PATHS = ("/health", "/models", "/api/v0/models", "/stats", "/models/available",
              "/config", "/contexts", "/chat/completions", "/install", *BRAND_FILES)
 OWN_PREFIXES = ("/v1/", "/hub/", "/contexts/", "/model/")
+# 转给网页界面的请求等响应头最多这么久：dsh 卡住时（比如读文件卡在 macOS 的授权上）浏览器
+# 拿到说明页，转发线程也不一直挂着。正常请求一两秒内就有响应头
+WEB_HEADER_TIMEOUT = 120
 # 逐跳的头：只管本服务与对端这一段连接，不转给另一头
 HOP_HEADERS = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te",
                "trailer", "upgrade", "proxy-authorization", "proxy-authenticate"}
@@ -543,13 +546,14 @@ class Handler(BaseHTTPRequestHandler):
             return
         # 页面要换标题（见下），不让 dsh 压缩：首页不到 1 KB，资源与接口照常压缩
         page = "text/html" in (self.headers.get("Accept") or "")
-        conn = http.client.HTTPConnection("127.0.0.1", WEB.port)
+        conn = http.client.HTTPConnection("127.0.0.1", WEB.port, timeout=WEB_HEADER_TIMEOUT)
         try:
             conn.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
             for k, v in self.headers.items():
                 if k.lower() not in HOP_HEADERS and not (page and k.lower() == "accept-encoding"):
                     conn.putheader(k, v)
             conn.endheaders()
+            sock = conn.sock
             left = int(self.headers.get("Content-Length") or 0)
             while left > 0:
                 chunk = self.rfile.read(min(left, 65536))
@@ -558,6 +562,12 @@ class Handler(BaseHTTPRequestHandler):
                 conn.send(chunk)
                 left -= len(chunk)
             resp = conn.getresponse()
+            # 上限只管等响应头：之后的流式响应（dsh 的事件流）两段之间隔多久都正常
+            sock.settimeout(None)
+        except TimeoutError:
+            conn.close()
+            self._web_down(f"{WEB_HEADER_TIMEOUT} 秒没有响应，稍后刷新本页")
+            return
         except (OSError, http.client.HTTPException) as e:
             conn.close()
             self._web_down(f"连不上：{e}")

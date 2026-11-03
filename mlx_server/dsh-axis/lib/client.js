@@ -106,12 +106,22 @@ window.__ModuleLoader__.load({
 			});
 		}
 
-		/** 首屏：标志加名字。data-axis-hero 供下面的样式找到 dsh 的标语那一栏。 */
+		/** 首屏：标志加名字，下面一行小字。data-axis-hero 供下面的样式找到 dsh 的标语那一栏。 */
 		function AxisHero({ size }) {
 			return jsxs("span", {
 				"data-axis-hero": "",
-				style: { display: "inline-flex", alignItems: "center", gap: 10 },
-				children: [jsx(AxisMark, { size }), jsx("span", { children: NAME })]
+				style: { display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 6 },
+				children: [
+					jsxs("span", {
+						style: { display: "inline-flex", alignItems: "center", gap: 10 },
+						children: [jsx(AxisMark, { size }), jsx("span", { children: NAME })]
+					}),
+					jsx("span", {
+						style: { fontSize: 14, fontWeight: 400, lineHeight: 1.4,
+							color: "var(--dsw-alias-label-tertiary, #8a8f98)" },
+						children: "完全运行在这台 Mac 上的本地模型"
+					})
+				]
 			});
 		}
 

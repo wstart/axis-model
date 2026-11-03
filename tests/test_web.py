@@ -92,7 +92,9 @@ class H(BaseHTTPRequestHandler):
             enc = self.headers.get("Accept-Encoding") or "none"
             self._send(200, ("<!doctype html><title>DeepSeek Harness</title><p>" + enc).encode(),
                        "text/html")
-        elif self.path == "/stream":
+        elif self.path == "/hang":
+            time.sleep(30)                  # 收了请求一直不回（像卡在 macOS 授权上那样）
+        elif self.path in ("/stream", "/slowstream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Transfer-Encoding", "chunked")
@@ -100,7 +102,7 @@ class H(BaseHTTPRequestHandler):
             for part in (b"one ", b"two ", b"three"):
                 self.wfile.write(b"%X\r\n%s\r\n" % (len(part), part))
                 self.wfile.flush()
-                time.sleep(0.05)
+                time.sleep(0.05 if self.path == "/stream" else 1)
             self.wfile.write(b"0\r\n\r\n")
         else:
             self._echo()
@@ -393,6 +395,23 @@ def test_brand_files_are_axis(serve, fake_splash):
         assert code == 200 and r.getheader("Content-Type") == ctype, path
         assert out == (dsh_backend.BUNDLE / "public" / path[1:]).read_bytes()
     assert json.loads(call(port, "GET", "/manifest.webmanifest")[2])["name"] == "Axis Model"
+
+
+def test_stuck_dsh_gets_a_page_instead_of_spinning_forever(web, monkeypatch):
+    """dsh 收了请求不回时，等响应头有上限：浏览器拿到说明页，转发线程不一直挂着。"""
+    port, _ = web
+    monkeypatch.setattr(server, "WEB_HEADER_TIMEOUT", 0.5)
+    t = time.time()
+    code, _, out = call(port, "GET", "/hang", headers={"Cookie": "a=1", "Accept": "text/html"})
+    assert code == 503 and "没有响应" in out.decode() and time.time() - t < 5
+
+
+def test_slow_stream_is_not_cut_by_the_header_timeout(web, monkeypatch):
+    """上限只管等响应头：响应开始以后（dsh 的事件流），两段之间隔多久都照样转。"""
+    port, _ = web
+    monkeypatch.setattr(server, "WEB_HEADER_TIMEOUT", 0.5)
+    code, _, out = call(port, "GET", "/slowstream", headers={"Cookie": "a=1"})
+    assert code == 200 and out == b"one two three"
 
 
 def test_head_and_delete_go_to_dsh(web):

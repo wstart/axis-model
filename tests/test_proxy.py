@@ -642,6 +642,21 @@ def test_preview_skips_reminders_and_names_tool_results():
     assert proxy.preview({"input": "hi"}) == "hi"
 
 
+def test_preview_of_dsh_web_turns_is_the_users_words():
+    """dsh 网页界面每轮在用户的话后面另加一条取样时间（第一轮还有运行环境说明、技能清单），
+    「最近请求」里要显示用户说的话，而不是「Time sampled while preparing ...」。"""
+    first = _dsh_turn("帮我写个脚本")
+    assert proxy.preview({"messages": first}) == "帮我写个脚本"
+    moved = proxy.prepare_body({"messages": _dsh_turn("帮我写个脚本")}, backend.Config(),
+                               "/v1/messages")
+    assert proxy.preview(moved) == "帮我写个脚本"
+    later = first + [{"role": "assistant", "content": "好"},
+                     {"role": "user", "content": "再加个参数"},
+                     {"role": "user", "content": [{"type": "text",
+                                                   "text": "Time sampled while preparing turn 2"}]}]
+    assert proxy.preview({"messages": later}) == "再加个参数"
+
+
 # ---------- 工具段预热 ----------
 
 TOOLS = [{"name": "Read", "description": "Read a file.", "input_schema": {

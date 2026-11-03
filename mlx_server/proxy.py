@@ -52,6 +52,8 @@ def drop_media(items: list[Any], text_type: str) -> int:
 # dsh 每个会话第一轮的固定说明：运行环境（工作目录、权限）一条，技能清单等提醒各一条
 _DSH_RUNTIME = "Current runtime context."
 _DSH_CONTEXT = (_DSH_RUNTIME, "<system-reminder>")
+# dsh 每轮在用户的话后面另加一条取样时间
+_DSH_META = (_DSH_RUNTIME, "Time sampled while preparing")
 
 
 def _lead_text(m: Any) -> str:
@@ -332,17 +334,26 @@ def preview(body: dict[str, Any]) -> str:
     if tail:
         used = [names.get(m.get("tool_call_id") or m.get("call_id")) for m in tail]
     else:
-        last = next((m for m in reversed(items) if m.get("role") == "user"), {})
-        content = last.get("content")
-        if isinstance(content, str):
-            content = [{"type": "text", "text": content}]
-        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
-        text = " ".join(b.get("text") or "" for b in blocks
-                        if b.get("type") in ("text", "input_text"))
-        text = _REMINDER.sub("", text).strip()
-        if text:
-            return text
-        used = [names.get(b.get("tool_use_id")) for b in blocks if b.get("type") == "tool_result"]
+        # 从这一轮的末尾往前找用户的话：dsh 在它后面另加的取样时间、运行环境说明，以及只有
+        # 提醒的消息（dsh 的技能清单）都跳过；碰到工具结果或上一条助手消息就停
+        used = []
+        for m in reversed(items):
+            if m.get("role") == "assistant":
+                break
+            if m.get("role") != "user" or _lead_text(m).startswith(_DSH_META):
+                continue
+            content = m.get("content")
+            if isinstance(content, str):
+                content = [{"type": "text", "text": content}]
+            blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+            text = " ".join(b.get("text") or "" for b in blocks
+                            if b.get("type") in ("text", "input_text"))
+            text = _REMINDER.sub("", text).strip()
+            if text:
+                return text
+            used = [names.get(b.get("tool_use_id")) for b in blocks if b.get("type") == "tool_result"]
+            if used:
+                break
     used = list(dict.fromkeys(n or "?" for n in used))  # 同一个工具连调几次只写一次
     return "工具结果: " + ", ".join(used) if used else ""
 
