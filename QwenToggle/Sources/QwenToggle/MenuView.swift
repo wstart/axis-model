@@ -146,15 +146,7 @@ struct MenuView: View {
 
     // MARK: 标题
 
-    private var header: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "cpu")
-                .foregroundStyle(.secondary)
-            Text("本地模型")
-                .font(.system(size: 13, weight: .semibold))
-            Spacer()
-        }
-    }
+    private var header: some View { PanelHeader() }
 
     // MARK: 错误
 
@@ -319,4 +311,39 @@ struct MenuView: View {
         }
     }
 
+}
+
+/// 面板标题：应用图标与名字，和访达里的图标、网页界面的标志是同一套
+struct PanelHeader: View {
+    var icon: NSImage = NSApp?.applicationIconImage ?? NSImage()
+    @State private var copied = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(nsImage: icon)
+                .resizable()
+                .frame(width: 22, height: 22)
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Axis Model")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("本地模型")
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            // 复制 Claude Code 等客户端的接入配置，免得回头翻安装输出或 README
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(Target.clientConfig(), forType: .string)
+                copied = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+            } label: {
+                Label(copied ? "已复制" : "接入配置", systemImage: copied ? "checkmark" : "link")
+                    .font(.system(size: 11))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(copied ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
+            .help("复制 Claude Code、OpenAI 兼容客户端接入本服务的配置")
+        }
+    }
 }

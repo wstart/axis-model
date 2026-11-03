@@ -60,6 +60,17 @@ final class StatusLogicTests: XCTestCase {
         XCTAssertEqual(ServerAPI.parseHealth(json(#"{"status": "ok", "model": "A"}"#)).web, "")
     }
 
+    // MARK: 接入配置
+
+    func testClientConfigUsesThePort() {
+        let c = Target.clientConfig(port: 1240)
+        XCTAssertTrue(c.contains("export ANTHROPIC_BASE_URL=http://127.0.0.1:1240\n"))
+        XCTAssertTrue(c.contains("export ANTHROPIC_AUTH_TOKEN=dummy\n"))
+        XCTAssertTrue(c.contains("export ANTHROPIC_MODEL=axis_model\n"))
+        XCTAssertTrue(c.contains("http://127.0.0.1:1240/v1"))
+        XCTAssertFalse(c.contains("1234"))
+    }
+
     // MARK: 更新进度
 
     func testUpdateProgressParse() {

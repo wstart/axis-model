@@ -72,6 +72,8 @@ class H(BaseHTTPRequestHandler):
             "enc": self.headers.get("Accept-Encoding"), "body": body.decode()}).encode())
 
     def do_GET(self):
+        while os.path.exists(os.path.join(home, "stall")):
+            time.sleep(0.05)
         if self.headers.get("Upgrade", "").lower() == "websocket":
             self.send_response(101)
             self.send_header("Upgrade", "websocket")
@@ -322,6 +324,31 @@ def test_start_timeout_restarts(make_dsh, monkeypatch):
     time.sleep(0.6)
     d.check()
     assert first.poll() is not None and d.proc is not first and d.state == "starting"
+
+
+def test_stuck_dsh_is_reported_and_recovers(make_dsh, serve, fake_splash, monkeypatch):
+    """进程还在却不响应（比如卡在 macOS 的授权上）：连续几次探测没响应就报「无响应」，
+    网页请求立刻回说明页，不用每个都等上限；恢复响应后自动回到 running。"""
+    monkeypatch.setattr(dsh_backend, "PROBE_TIMEOUT", 0.3)
+    port = serve(make_backend(fake_splash.port))
+    d = make_dsh(port)
+    monkeypatch.setattr(server, "WEB", d)
+    d.start()
+    wait_state(d, "running")
+    d.check()
+    assert d.state == "running"
+    (d.home / "stall").write_text("")
+    for _ in range(dsh_backend.STUCK_AFTER):
+        d.check()
+    assert d.state == "stuck" and "没有响应" in d.error
+    assert json.loads(request(port, "GET", "/health")[1])["web"]["status"] == "stuck"
+    t = time.time()
+    code, _, out = call(port, "GET", "/", headers={"Cookie": "a=1", "Accept": "text/html"})
+    assert code == 503 and "没有响应" in out.decode() and time.time() - t < 1
+    (d.home / "stall").unlink()
+    d.check()
+    assert (d.state, d.error) == ("running", "")
+    assert len(calls(d)) == 2                       # 建 profile + 启动，没有重启
 
 
 # ---------- 转发 ----------

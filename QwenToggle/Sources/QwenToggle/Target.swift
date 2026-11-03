@@ -20,4 +20,17 @@ enum Target {
     static var webLoginFile: String {
         "\(NSHomeDirectory())/Library/Application Support/AxisModel/dsh-login-\(port).url"
     }
+
+    /// 面板「接入」复制的客户端配置：Claude Code 的环境变量，加上 OpenAI 兼容客户端要填的三项。
+    /// 与 install.sh 结尾打印的一致，模型名固定是 axis_model，换模型不用改
+    static func clientConfig(port: Int = port) -> String {
+        """
+        # Claude Code：加进 ~/.zshrc，或在启动 claude 前执行
+        export ANTHROPIC_BASE_URL=http://127.0.0.1:\(port)
+        export ANTHROPIC_AUTH_TOKEN=dummy
+        export ANTHROPIC_MODEL=axis_model
+        # OpenAI 兼容客户端：base URL http://127.0.0.1:\(port)/v1，模型 axis_model，API key 随便填
+
+        """
+    }
 }

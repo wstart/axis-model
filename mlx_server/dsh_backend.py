@@ -17,6 +17,7 @@ dsh 是 DeepSeek 的智能体框架，自带浏览器界面。这里把它的 we
 from __future__ import annotations
 
 import filecmp
+import http.client
 import json
 import os
 import shutil
@@ -42,6 +43,9 @@ BUNDLE_COPY = "axis-bundle"
 START_TIMEOUT = 120
 RESTART_WINDOW, RESTART_LIMIT = 600, 3
 WATCH_INTERVAL = 5
+# 运行中每次检查都探测一下 dsh 还响不响应：进程在、却连续 STUCK_AFTER 次 PROBE_TIMEOUT 秒内
+# 没回话（比如读文件卡在 macOS 的授权弹窗上），就报无响应，网页请求不必一个个等到超时
+PROBE_TIMEOUT, STUCK_AFTER = 3, 3
 INSTALL_HINT = "网页界面（dsh）没有装好：在仓库目录重新运行 ./install.sh"
 
 
@@ -60,7 +64,8 @@ class DshError(RuntimeError):
 class Dsh:
     """dsh web 子进程。run() 在后台线程里起它并看着：起来要几秒，不该拖住模型接口。
 
-    状态 state：stopped / missing（没装）/ starting / running / failed（error 说明原因）。
+    状态 state：stopped / missing（没装）/ starting / running / stuck（进程在但不响应）/
+    failed（error 说明原因）。
     子进程和本服务同属一个进程组，launchd 停服务时一起清掉。
     """
 
@@ -78,6 +83,7 @@ class Dsh:
         self.error = ""
         self._since = 0.0
         self._starts: list[float] = []
+        self._misses = 0                            # 连续几次探测没响应
         self._tail: deque[str] = deque(maxlen=20)
 
     def installed(self) -> bool:
@@ -166,6 +172,7 @@ class Dsh:
             self.state, self.error = "missing", INSTALL_HINT
             return
         self.state, self.error, self._since = "starting", "", time.time()
+        self._misses = 0
         self._starts.append(self._since)
         try:
             cmd = self._prepare()
@@ -230,10 +237,13 @@ class Dsh:
     def check(self):
         """看门狗的一次检查：进程退出或启动超时就重启，短时间内反复失败就不再重启。"""
         p = self.proc
-        if self.state not in ("starting", "running") or p is None:
+        if self.state not in ("starting", "running", "stuck") or p is None:
             return
         if p.poll() is None:
-            if self.state == "running" or time.time() - self._since < START_TIMEOUT:
+            if self.state in ("running", "stuck"):
+                self._probe()
+                return
+            if time.time() - self._since < START_TIMEOUT:
                 return
             why = f"{START_TIMEOUT} 秒内没有就绪：{self._why()}"
         else:
@@ -249,6 +259,32 @@ class Dsh:
             return
         print(f"[dsh] {why}，重启", flush=True)
         self.start()
+
+    def _probe(self):
+        """问 dsh 一句（任何 HTTP 响应都算活着，没登录的 401 也算），据此在 running 与 stuck
+        之间切换。卡住不重启：卡在授权上时重启了也一样，还会打断正在跑的任务。"""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=PROBE_TIMEOUT)
+        try:
+            conn.request("HEAD", "/")
+            conn.getresponse().read()
+            alive = True
+        except (OSError, http.client.HTTPException):
+            alive = False
+        finally:
+            conn.close()
+        if alive:
+            self._misses = 0
+            if self.state == "stuck":
+                self.state, self.error = "running", ""
+                print("[dsh] 网页界面恢复响应", flush=True)
+            return
+        self._misses += 1
+        if self._misses >= STUCK_AFTER and self.state == "running":
+            self.state = "stuck"
+            self.error = (f"网页界面进程还在，但约 {STUCK_AFTER * (WATCH_INTERVAL + PROBE_TIMEOUT)} 秒"
+                          "没有响应。屏幕上如果有 macOS 的授权弹窗（访问桌面、文稿等），点允许后会"
+                          "自动恢复；否则在菜单栏重启服务")
+            print(f"[dsh] {self.error}", flush=True)
 
     def run(self):
         """后台线程入口：起 dsh 并一直看着它。"""

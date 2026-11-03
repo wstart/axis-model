@@ -36,6 +36,7 @@ struct ActionGrid: View {
         switch s.health.web {
         case "", "running": return nil
         case "starting":    return "启动中"
+        case "stuck":       return "无响应"
         default:            return s.health.reachable ? "未运行" : nil
         }
     }
