@@ -49,6 +49,39 @@ def drop_media(items: list[Any], text_type: str) -> int:
     return n
 
 
+# dsh 每个会话第一轮的固定说明：运行环境（工作目录、权限）一条，技能清单等提醒各一条
+_DSH_RUNTIME = "Current runtime context."
+_DSH_CONTEXT = (_DSH_RUNTIME, "<system-reminder>")
+
+
+def _lead_text(m: Any) -> str:
+    """消息开头的文字（content 是字符串，或第一块是文字）。"""
+    c = m.get("content") if isinstance(m, dict) else None
+    if isinstance(c, list) and c and isinstance(c[0], dict):
+        c = c[0].get("text")
+    return c if isinstance(c, str) else ""
+
+
+def dsh_context_first(messages: list[Any]) -> None:
+    """dsh 把第一轮的固定说明作为单独的用户消息排在用户的话后面。splash 只在请求的分叉处
+    留还原点（Qwen3.x 线性注意力的状态退不回任意位置），用户的话一变，后面几千 token 的
+    说明每个新会话都要重算，27B 上要十几秒。这里把开头连续的用户消息里 dsh 的说明挪到前面
+    （各自保持原来的先后），同一工作区的新会话从第三个起首字约 1 秒。每轮按同一规则改，
+    前后轮的前缀一致；没有 dsh 的运行环境说明就不动，别的客户端不受影响。"""
+    i = 0
+    while i < len(messages) and isinstance(messages[i], dict) \
+            and messages[i].get("role") in ("system", "developer"):
+        i += 1
+    j = i
+    while j < len(messages) and isinstance(messages[j], dict) and messages[j].get("role") == "user":
+        j += 1
+    head = messages[i:j]
+    if not any(_lead_text(m).startswith(_DSH_RUNTIME) for m in head):
+        return
+    ctx = [m for m in head if _lead_text(m).startswith(_DSH_CONTEXT)]
+    messages[i:j] = ctx + [m for m in head if not _lead_text(m).startswith(_DSH_CONTEXT)]
+
+
 def prepare_body(body: dict[str, Any], cfg: Config, path: str,
                  vision: bool = True) -> dict[str, Any]:
     """转发前改写请求体。
@@ -58,6 +91,7 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str,
       没有按名路由的必要
     - 当前模型不支持图片时（vision 为假），图片与文档换成文字占位：splash 对它们
       回 400，而客户端每轮都带着整段历史，一张截图会让这个会话之后每轮都失败
+    - dsh 第一轮的固定说明挪到用户的话前面，新会话共用前缀缓存（见 dsh_context_first）
     - 客户端没给的采样参数用面板上的设置补上
     - 思考开关以面板为准，除非请求自己在 chat_template_kwargs 里指定了：
       Qwen 模板默认思考，Anthropic 的 thinking 字段又压不过模板开关。
@@ -78,6 +112,8 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str,
             print(f"[请求] 当前模型不支持图片，{n} 个图片/文档已换成文字占位", flush=True)
     if path.endswith("/count_tokens"):
         return body
+    if isinstance(body.get("messages"), list):
+        dsh_context_first(body["messages"])
     for k in ("temperature", "top_p", "top_k"):
         if body.get(k) is None:
             body[k] = getattr(cfg, k)

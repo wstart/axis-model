@@ -401,6 +401,61 @@ def test_client_choice_on_thinking_history_wins(path, body):
     assert b.get("preserve_thinking") in (None, False)
 
 
+# ---------- dsh 首轮的固定说明挪到前面 ----------
+
+def _dsh_turn(prompt: str) -> list:
+    """dsh 新会话第一轮：用户的话、运行环境说明、技能清单、取样时间各一条用户消息。"""
+    return [
+        {"role": "user", "content": prompt},
+        {"role": "user", "content": "Current runtime context. This snapshot supersedes ...\n\ncwd"},
+        {"role": "user", "content": "<system-reminder>\nA skill is a reusable set ...</system-reminder>"},
+        {"role": "user", "content": [{"type": "text", "text": "Time sampled while preparing turn 1",
+                                      "cache_control": {"type": "ephemeral"}}]},
+    ]
+
+
+def test_dsh_context_moves_before_the_prompt():
+    """splash 只在请求分叉处留还原点：用户的话排在固定说明前面，新会话每次都要重算后面
+    几千 token。挪到前面后，同一工作区的新会话共用这段前缀；取样时间每轮都变，留在后面。"""
+    turn = _dsh_turn("你好")
+    want = [turn[1]["content"], turn[2]["content"], "你好", "time"]
+    b = proxy.prepare_body({"messages": turn}, backend.Config(), "/v1/messages")
+    assert [m["content"] if isinstance(m["content"], str) else "time"
+            for m in b["messages"]] == want
+
+
+def test_dsh_reorder_is_stable_across_turns():
+    """会话后面的轮次带着整段历史，按同一规则改：前缀与上一轮改过的一致，会话内缓存照用。"""
+    first = proxy.prepare_body({"messages": _dsh_turn("你好")}, backend.Config(),
+                               "/v1/messages")["messages"]
+    later = _dsh_turn("你好") + [{"role": "assistant", "content": "在"},
+                                {"role": "user", "content": "继续"}]
+    b = proxy.prepare_body({"messages": later}, backend.Config(), "/v1/messages")
+    assert b["messages"][:4] == first and b["messages"][4:] == later[4:]
+    again = proxy.prepare_body({"messages": b["messages"]}, backend.Config(), "/v1/messages")
+    assert again["messages"] == b["messages"]
+
+
+def test_dsh_reorder_in_chat_completions_after_system():
+    """dsh 命令行走 /chat/completions：system 消息在最前，之后同样处理。"""
+    turn = [{"role": "system", "content": "sys"}] + _dsh_turn("你好")
+    b = proxy.prepare_body({"messages": turn}, backend.Config(), "/chat/completions")
+    assert b["messages"][0] == turn[0] and b["messages"][3]["content"] == "你好"
+
+
+def test_other_clients_messages_are_untouched():
+    """没有 dsh 的运行环境说明就不动：Claude Code 的提醒和话在同一条消息里，也可能
+    几条用户消息连着。"""
+    cc = [{"role": "user", "content": [{"type": "text", "text": "<system-reminder>x</system-reminder>"},
+                                       {"type": "text", "text": "改一下 bug"}]}]
+    two = [{"role": "user", "content": "先说这个"},
+           {"role": "user", "content": "<system-reminder>y</system-reminder>"}]
+    for msgs in (cc, two):
+        b = proxy.prepare_body({"messages": json.loads(json.dumps(msgs))}, backend.Config(),
+                               "/v1/messages")
+        assert b["messages"] == msgs
+
+
 def test_count_tokens_is_left_alone():
     b = proxy.prepare_body({"model": "x", "messages": []}, backend.Config(),
                            "/v1/messages/count_tokens")

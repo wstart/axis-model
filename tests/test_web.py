@@ -204,7 +204,8 @@ def test_start_builds_profile_and_writes_login_file(make_dsh, capsys):
     assert "--from-default-profile" in build["argv"]
     argv = run["argv"]
     patches = [argv[i + 1] for i, a in enumerate(argv) if a == "--patch"]
-    assert patches == [str(d.home / dsh_backend.OVERLAY), str(dsh_backend.LOCK)]
+    assert patches == [str(d.home / dsh_backend.OVERLAY),
+                       str(d.home / dsh_backend.BUNDLE_COPY / "lock.patch.yml")]
     assert argv[argv.index("--port") + 1] == str(d.port) and "--no-open" in argv
     assert argv[argv.index("--public-url") + 1] == "http://127.0.0.1:4321/"
     assert "127.0.0.1:4321" in argv and "localhost:4321" in argv
@@ -226,12 +227,13 @@ def test_existing_profile_is_left_alone(make_dsh):
     assert (prof / "cordis.patch.yml").read_text() == "# user edit\n"
     (run,) = calls(d)
     assert "--from-default-profile" not in run["argv"]
-    assert [a for a in run["argv"] if a.endswith(".yml")] == [str(dsh_backend.LOCK)]
+    assert [a for a in run["argv"] if a.endswith(".yml")] == [
+        str(d.home / dsh_backend.BUNDLE_COPY / "lock.patch.yml")]
 
 
 def test_bundle_is_linked_into_profile(make_dsh):
     """Axis 组合包每次启动都核对：已有 profile 补上链接、link: 依赖与组合包列表，用户自己
-    装的插件原样保留，不重复添加；链接指向旧位置（仓库挪过）时改指现在的。"""
+    装的插件原样保留，不重复添加；旧版指向仓库的链接改指 DSH_HOME 下的副本。"""
     d = make_dsh(4321, sessions=False)
     prof = d.home / "profiles" / "axis"
     (prof / "node_modules" / "@axis-model").mkdir(parents=True)
@@ -245,13 +247,28 @@ def test_bundle_is_linked_into_profile(make_dsh):
         d.start()
         wait_state(d, "running")
         d.stop()
-        assert os.readlink(link) == str(dsh_backend.BUNDLE)
+        copy = d.home / dsh_backend.BUNDLE_COPY
+        assert os.readlink(link) == str(copy)
         manifest = json.loads((prof / "package.json").read_text())
         assert manifest["dependencies"] == {"user-plugin": "^1.0.0",
-                                            dsh_backend.BUNDLE_NAME: f"link:{dsh_backend.BUNDLE}"}
+                                            dsh_backend.BUNDLE_NAME: f"link:{copy}"}
         assert manifest["dsh"]["profile"]["bundles"] == [
             "@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "user-plugin",
             dsh_backend.BUNDLE_NAME]
+
+
+def test_bundle_copy_follows_the_repo(make_dsh):
+    """dsh 读的是 DSH_HOME 下的副本（仓库在桌面时，运行时读桌面会卡在 macOS 授权上）：
+    副本过期（改过、多出旧文件）时整份换成仓库里的。"""
+    d = make_dsh(4321, sessions=False)
+    copy = d.home / dsh_backend.BUNDLE_COPY
+    (copy / "lib").mkdir(parents=True)
+    (copy / "lib" / "client.js").write_text("old")
+    (copy / "stale.txt").write_text("old")
+    d.start()
+    wait_state(d, "running")
+    assert dsh_backend._same_tree(dsh_backend.BUNDLE, copy)
+    assert not (copy / "stale.txt").exists()
 
 
 def test_new_profile_gets_bundle(make_dsh):
@@ -260,7 +277,8 @@ def test_new_profile_gets_bundle(make_dsh):
     d.start()
     wait_state(d, "running")
     prof = d.home / "profiles" / "axis"
-    assert (prof / "node_modules" / dsh_backend.BUNDLE_NAME).resolve() == dsh_backend.BUNDLE
+    assert (prof / "node_modules" / dsh_backend.BUNDLE_NAME).resolve() == (
+        d.home / dsh_backend.BUNDLE_COPY).resolve()
     assert json.loads((prof / "package.json").read_text())["dsh"]["profile"]["bundles"] == [
         dsh_backend.BUNDLE_NAME]
 
@@ -370,7 +388,7 @@ def test_page_title_is_axis(web):
 def test_brand_files_are_axis(serve, fake_splash):
     """标签图标与 manifest 由本服务给 Axis 的，网页界面没起来时也一样。"""
     port = serve(make_backend(fake_splash.port))
-    for path, ctype in server.BRAND_FILES.items():
+    for path, (_, ctype) in server.BRAND_FILES.items():
         code, r, out = call(port, "GET", path)
         assert code == 200 and r.getheader("Content-Type") == ctype, path
         assert out == (dsh_backend.BUNDLE / "public" / path[1:]).read_bytes()
@@ -469,3 +487,5 @@ def test_lock_holds_with_real_dsh(tmp_path):
     assert "outside" not in rows["llm-pi-ai"] and "process.env.AXIS_MODEL_URL" in rows["llm-pi-ai"]
     assert "provider: axis" in rows["agent-default-model"]
     assert "'@axis-model/dsh-axis'" in rows["ui-brand-axis"]
+    # 系统提示词不再自称 DeepSeek Harness（Axis 的身份由组合包的宿主半边加）
+    assert "includeHarnessIdentity: false" in rows["system-prompt"]

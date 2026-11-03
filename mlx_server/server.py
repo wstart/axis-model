@@ -102,9 +102,12 @@ WEB: dsh_backend.Dsh | None = None
 LOCAL_HOSTS = ("127.0.0.1", "localhost", "[::1]")
 # splash 存下的 Responses 结果（previous_response_id 接着用的那些）
 RESPONSE_ID = re.compile(r"/v1/responses/[\w-]+")
-# 网页界面的标签图标与 manifest 由本服务给 Axis 的版本（dsh-axis/public/），dsh 的是 DeepSeek 的
-BRAND_FILES = {"/favicon.svg": "image/svg+xml", "/favicon-dark.svg": "image/svg+xml",
-               "/manifest.webmanifest": "application/manifest+json"}
+# 网页界面的标签图标与 manifest 由本服务给 Axis 的版本（dsh-axis/public/），dsh 的是 DeepSeek 的。
+# 启动时读进内存：仓库常在桌面，运行时再去读可能卡在 macOS 的隐私授权上
+BRAND_FILES = {path: ((dsh_backend.BUNDLE / "public" / path[1:]).read_bytes(), ctype)
+               for path, ctype in (("/favicon.svg", "image/svg+xml"),
+                                   ("/favicon-dark.svg", "image/svg+xml"),
+                                   ("/manifest.webmanifest", "application/manifest+json"))}
 # 本服务自己的路径；其余都是网页界面（dsh）的。/v1/ 下没有的路径仍回接口格式的 404
 OWN_PATHS = ("/health", "/models", "/api/v0/models", "/stats", "/models/available",
              "/config", "/contexts", "/chat/completions", "/install", *BRAND_FILES)
@@ -325,9 +328,9 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/install":
             self._json(installer.status())
         elif path in BRAND_FILES:
-            data = (dsh_backend.BUNDLE / "public" / path[1:]).read_bytes()
+            data, ctype = BRAND_FILES[path]
             self.send_response(200)
-            self.send_header("Content-Type", BRAND_FILES[path])
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)

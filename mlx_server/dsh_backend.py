@@ -7,8 +7,8 @@ dsh 是 DeepSeek 的智能体框架，自带浏览器界面。这里把它的 we
   - 私有安装：install-dsh.sh 把固定版本的 Node 与 dsh 装进 runtime 目录，DSH_HOME 也在
     里面，与机器上原有的 dsh、~/.dsh 互不相干
   - Axis 品牌、只用本机模型：都在 dsh-axis/ 里，不改 dsh 的安装文件。那里的组合包换掉官方
-    品牌（每次启动前链进 profile）；lock.patch.yml 排在所有配置层之后，模型只剩经本服务调的
-    本机模型，DeepSeek 官方 API、账号、联网搜索、反馈与遥测都关掉
+    品牌（每次启动前复制到 DSH_HOME、链进 profile）；lock.patch.yml 排在所有配置层之后，
+    模型只剩经本服务调的本机模型，DeepSeek 官方 API、账号、联网搜索、反馈与遥测都关掉
   - 登录：dsh 每次启动生成新令牌，带在它打印的网址里；浏览器用它换一个 30 天有效、dsh
     重启后仍认的 Cookie。令牌只写进仅本用户可读的文件，由菜单栏带着它打开网页，不经 HTTP
     给出：本机其他账户也连得上 :1234，而 dsh 能在这台机器上执行命令
@@ -16,8 +16,10 @@ dsh 是 DeepSeek 的智能体框架，自带浏览器界面。这里把它的 we
 
 from __future__ import annotations
 
+import filecmp
 import json
 import os
+import shutil
 import signal
 import subprocess
 import threading
@@ -33,11 +35,22 @@ OVERLAY = "axis.patch.yml"
 BUNDLE = Path(__file__).resolve().parent / "dsh-axis"
 BUNDLE_NAME = "@axis-model/dsh-axis"
 LOCK = BUNDLE / "lock.patch.yml"
+# dsh 用的是组合包在 DSH_HOME 下的这份副本，不直接读仓库：仓库常放在桌面，macOS 对桌面有
+# 隐私保护，dsh 运行时读那里会卡在授权上（锁屏时没人点就一直卡），整个网页界面跟着停
+BUNDLE_COPY = "axis-bundle"
 # 多久没打印就绪网址算启动失败；RESTART_WINDOW 秒内最多自动重启 RESTART_LIMIT 次
 START_TIMEOUT = 120
 RESTART_WINDOW, RESTART_LIMIT = 600, 3
 WATCH_INTERVAL = 5
 INSTALL_HINT = "网页界面（dsh）没有装好：在仓库目录重新运行 ./install.sh"
+
+
+def _same_tree(a: Path, b: Path) -> bool:
+    """两个目录里的文件（相对路径与内容）是否完全一样。"""
+    def files(d: Path) -> list[Path]:
+        return sorted(f.relative_to(d) for f in d.rglob("*") if f.is_file()) if d.is_dir() else []
+    fa = files(a)
+    return fa == files(b) and all(filecmp.cmp(a / f, b / f, shallow=False) for f in fa)
 
 
 class DshError(RuntimeError):
@@ -95,7 +108,8 @@ class Dsh:
             if r.returncode or not (prof / "package.json").exists():
                 raise DshError(f"新建 dsh profile 失败：{(r.stderr or r.stdout).strip()[-300:]}")
             print(f"[dsh] 新建 profile {PROFILE}", flush=True)
-        self._link_bundle(prof)
+        bundle = self._copy_bundle()
+        self._link_bundle(prof, bundle)
         cmd = [str(self.node), str(self.script), "--profile", PROFILE]
         if self.sessions:
             self.sessions.mkdir(parents=True, exist_ok=True)
@@ -105,7 +119,7 @@ class Dsh:
                 f"    root: {json.dumps(str(self.sessions), ensure_ascii=False)}\n")
             cmd += ["--patch", str(self.home / OVERLAY)]
         # 锁定补丁放在最后：网页上的设置存在 profile 里，盖不过它
-        cmd += ["--patch", str(LOCK)]
+        cmd += ["--patch", str(bundle / LOCK.name)]
         return cmd + [
             "--no-open", "--host", "127.0.0.1", "--port", str(self.port),
             # 浏览器经本服务访问：打印的登录网址指向本服务，来源校验认本服务的端口
@@ -113,22 +127,33 @@ class Dsh:
             "--trusted-host", f"127.0.0.1:{self.public_port}",
             "--trusted-host", f"localhost:{self.public_port}"]
 
-    def _link_bundle(self, prof: Path):
-        """把 Axis 组合包链进 profile：node_modules 里的符号链接、link: 依赖（之后 dsh 的插件
+    def _copy_bundle(self) -> Path:
+        """组合包复制到 DSH_HOME 下（见 BUNDLE_COPY）。与仓库里的一致就不动，否则整份换掉。"""
+        dest = self.home / BUNDLE_COPY
+        if not _same_tree(BUNDLE, dest):
+            tmp = dest.with_name(dest.name + ".new")
+            shutil.rmtree(tmp, ignore_errors=True)
+            shutil.copytree(BUNDLE, tmp)
+            shutil.rmtree(dest, ignore_errors=True)
+            tmp.rename(dest)
+        return dest
+
+    def _link_bundle(self, prof: Path, bundle: Path):
+        """把组合包的副本链进 profile：node_modules 里的符号链接、link: 依赖（之后 dsh 的插件
         页用 pnpm 装别的插件时保留它）、组合包列表。每次启动核对一遍，只补缺的、改不对的：
-        已有 profile 也会加上，仓库换了位置链接跟着改，用户自己装的插件不动。"""
+        已有 profile 也会加上，旧版指向仓库的链接改指副本，用户自己装的插件不动。"""
         link = prof / "node_modules" / BUNDLE_NAME
-        if not link.is_symlink() or os.readlink(link) != str(BUNDLE):
+        if not link.is_symlink() or os.readlink(link) != str(bundle):
             link.parent.mkdir(parents=True, exist_ok=True)
             if link.is_symlink():
                 link.unlink()
-            link.symlink_to(BUNDLE, target_is_directory=True)
+            link.symlink_to(bundle, target_is_directory=True)
         path = prof / "package.json"
         manifest = json.loads(path.read_text())
         deps = manifest.setdefault("dependencies", {})
         bundles = manifest.setdefault("dsh", {}).setdefault("profile", {}).setdefault("bundles", [])
-        if deps.get(BUNDLE_NAME) != f"link:{BUNDLE}" or BUNDLE_NAME not in bundles:
-            deps[BUNDLE_NAME] = f"link:{BUNDLE}"
+        if deps.get(BUNDLE_NAME) != f"link:{bundle}" or BUNDLE_NAME not in bundles:
+            deps[BUNDLE_NAME] = f"link:{bundle}"
             if BUNDLE_NAME not in bundles:
                 bundles.append(BUNDLE_NAME)
             # 与 dsh 自己写这份文件的格式相同：两格缩进，末尾换行

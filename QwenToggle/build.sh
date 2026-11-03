@@ -29,6 +29,8 @@ echo "▸ 组装 .app…"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 cp "$BUILD_DIR/$EXEC_NAME" "$APP_DIR/Contents/MacOS/$EXEC_NAME"
+# 访达、通知、登录项里显示的图标（由 AppIcon/make_icon.swift 生成）
+cp AppIcon/AppIcon.icns "$APP_DIR/Contents/Resources/AppIcon.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -43,6 +45,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <key>AXBuildDate</key>             <string>$BUILD_DATE</string>
     <key>CFBundlePackageType</key>     <string>APPL</string>
     <key>CFBundleExecutable</key>      <string>$EXEC_NAME</string>
+    <key>CFBundleIconFile</key>        <string>AppIcon</string>
     <key>LSMinimumSystemVersion</key>  <string>14.0</string>
     <!-- 菜单栏应用：不在 Dock 显示，无主窗口 -->
     <key>LSUIElement</key>             <true/>
