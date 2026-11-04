@@ -22,6 +22,11 @@ final class SystemMonitor: ObservableObject {
     private let log = LogStore.shared
     private var timer: Timer?
     private var refreshing = false
+    // 面板关着时没人看客户端列表与内存：每 SLOW_EVERY 轮（15 秒）才跑一次 lsof，接入、断开的
+    // 日志照记，只是晚几秒。一次 lsof 约 50ms CPU，每 3 秒一次相当于常年占着单核的近 2%
+    private var panelOpen = false
+    private var ticks = 0
+    private static let slowEvery = 5
 
     // MARK: - 生命周期
 
@@ -43,8 +48,19 @@ final class SystemMonitor: ObservableObject {
         // 先在同步作用域取出强引用再用。
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             guard let strongSelf = self else { return }
-            Task { @MainActor in strongSelf.refresh() }
+            Task { @MainActor in strongSelf.tick() }
         }
+    }
+
+    private func tick() {
+        ticks += 1
+        if panelOpen || ticks % Self.slowEvery == 0 { refresh() }
+    }
+
+    /// 面板打开时立刻刷新、之后每 3 秒一次；关上后回到慢速
+    func setPanelOpen(_ open: Bool) {
+        panelOpen = open
+        if open { refresh() }
     }
 
     // MARK: - 状态刷新
@@ -80,12 +96,13 @@ final class SystemMonitor: ObservableObject {
 
     // MARK: - 客户端探测
 
-    /// 谁正连着推理端口。用 lsof 找出向 :1234 发起连接的进程（监听的服务端自己不算）。
+    /// 谁正连着推理端口。用 lsof 找出向服务端口发起连接的进程（监听的服务端自己不算）。
     nonisolated static func detectClients() -> [ClientInfo] {
+        let port = Target.port
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
         // +c 0 显示完整进程名，否则会被截断成前 9 个字符
-        p.arguments = ["-nP", "+c", "0", "-i", "TCP:1234"]
+        p.arguments = ["-nP", "+c", "0", "-i", "TCP:\(port)"]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         p.environment = env
@@ -106,10 +123,10 @@ final class SystemMonitor: ObservableObject {
         for line in out.split(separator: "\n").dropFirst() {
             guard line.contains("ESTABLISHED") else { continue }
             // NAME 形如 127.0.0.1:58886->127.0.0.1:1234
-            // 只要"发起方"：箭头右侧是 :1234
+            // 只要"发起方"：箭头右侧是服务端口
             guard let arrow = line.range(of: "->") else { continue }
             let dest = line[arrow.upperBound...]
-            guard dest.contains(":1234") else { continue }
+            guard dest.contains(":\(port) ") else { continue }      // 后面跟着「 (ESTABLISHED)」
 
             let cols = line.split(separator: " ", omittingEmptySubsequences: true)
             guard cols.count >= 2, let pid = Int32(cols[1]), pid != me else { continue }

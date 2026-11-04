@@ -303,6 +303,17 @@ final class MLXServerController: ObservableObject {
         }
     }
 
+    /// 面板、上下文窗口开着时每轮都取速度、缓存等详情；都关着时每 5 轮（10 秒）取一次：
+    /// /health 与下载进度照旧每轮取（菜单栏图标与上面的百分比、服务中断的通知靠它们）
+    private var panelOpen = false
+    private var contextsOpen = false
+
+    func setViewing(panel: Bool? = nil, contexts: Bool? = nil) {
+        if let panel { panelOpen = panel }
+        if let contexts { contextsOpen = contexts }
+        if panelOpen || contextsOpen { poll() }
+    }
+
     private func poll() {
         // 上一轮还没回来（服务忙、请求在等超时）就不再叠一轮，免得后台线程越堆越多
         guard !polling else { return }
@@ -310,10 +321,11 @@ final class MLXServerController: ObservableObject {
         pollSeq += 1
         let seq = pollSeq
         let launchd = managedByLaunchd
+        let details = panelOpen || contextsOpen || seq % 5 == 0
         Task.detached(priority: .utility) {
             let h = ServerAPI.health()
-            let s = h.ready ? ServerAPI.stats() : nil
-            let c = h.ready ? ServerAPI.config() : nil
+            let s = h.ready && details ? ServerAPI.stats() : nil
+            let c = h.ready && details ? ServerAPI.config() : nil
             // 连不上时问 launchd 进程在不在：旧服务加载模型期间不监听端口
             let pid = launchd && !h.reachable ? Self.launchdPID() : nil
             // 待命态也要刷：下载第一个模型、切换模型全靠管理接口，它们此时照常可用

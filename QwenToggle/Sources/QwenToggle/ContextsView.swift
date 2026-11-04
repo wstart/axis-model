@@ -17,7 +17,8 @@ struct ContextsView: View {
                 .frame(minWidth: 420)
         }
         .frame(minWidth: 780, minHeight: 480)
-        .onAppear { s.refreshContexts() }
+        .onAppear { s.refreshContexts(); s.setViewing(contexts: true) }
+        .onDisappear { s.setViewing(contexts: false) }
         // 累计请求数随 2 秒一次的轮询更新：变了就说明有请求刚完成，窗口开着时自动跟上
         .onChange(of: s.stats.totalRequests) { _, _ in s.refreshContexts() }
     }

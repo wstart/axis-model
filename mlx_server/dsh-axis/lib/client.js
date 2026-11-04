@@ -42,10 +42,10 @@ window.__ModuleLoader__.load({
 					if (document.visibilityState === "visible") {
 						try {
 							const health = await get("/health");
-							const active = health.status === "ok" ? (await get("/stats")).active || [] : [];
-							if (alive) setStatus({ health, active });
+							const stats = health.status === "ok" ? await get("/stats") : {};
+							if (alive) setStatus({ health, active: stats.active || [], recent: stats.recent || {} });
 						} catch {
-							if (alive) setStatus({ health: null, active: [] });
+							if (alive) setStatus({ health: null, active: [], recent: {} });
 						}
 					}
 					if (alive) timer = setTimeout(tick, POLL_MS);
@@ -64,7 +64,10 @@ window.__ModuleLoader__.load({
 		const ORANGE = "var(--dsw-alias-state-warn-primary, #f59e0b)";
 		const GRAY = "var(--dsw-alias-state-idle-primary, #9ca3af)";
 
-		/** 状态行的一句话：空闲时是模型名，读上下文时带进度，同时有几个请求（别的客户端的也算）就标出来。 */
+		/**
+		 * 状态行的一句话：空闲时是模型名；读上下文时带进度与预计还要多久（按最近的读取速度估），
+		 * 生成时带已生成的 token 数；同时有几个请求（别的客户端的也算）就标出来。
+		 */
 		function describe(status) {
 			const h = status.health;
 			if (!h) return { color: GRAY, text: "连不上 Axis 服务", title: "" };
@@ -72,8 +75,15 @@ window.__ModuleLoader__.load({
 			if (h.status !== "ok") return { color: ORANGE, text: "待命：没有加载模型", title: h.error || "" };
 			const reading = status.active.find((r) => r.phase === "prefill");
 			let text = h.model;
-			if (reading) text = `读取上下文 ${Math.floor(100 * reading.prompt_processed / Math.max(1, reading.prompt_tokens))}%`;
-			else if (status.active.length) text = "生成中";
+			if (reading) {
+				text = `读取上下文 ${Math.floor(100 * reading.prompt_processed / Math.max(1, reading.prompt_tokens))}%`;
+				const left = (reading.prompt_tokens - reading.prompt_processed) / status.recent.prefill_tps;
+				if (left >= 2 && Number.isFinite(left)) text += ` · 约 ${Math.round(left)} 秒`;
+			} else if (status.active.length === 1) {
+				text = `生成中 · ${status.active[0].generated} token`;
+			} else if (status.active.length) {
+				text = "生成中";
+			}
 			if (status.active.length > 1) text += ` · ${status.active.length} 个请求`;
 			return { color: GREEN, text, title: h.model, busy: status.active.length > 0 };
 		}

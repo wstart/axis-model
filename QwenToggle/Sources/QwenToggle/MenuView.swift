@@ -28,6 +28,9 @@ struct MenuView: View {
         }
         .padding(14)
         .frame(width: 330)
+        // 面板开着时刷得勤，关上后慢下来（见 SystemMonitor、MLXServerController 的轮询）
+        .onAppear { c.setPanelOpen(true); s.setViewing(panel: true) }
+        .onDisappear { c.setPanelOpen(false); s.setViewing(panel: false) }
     }
 
     // MARK: 更新
