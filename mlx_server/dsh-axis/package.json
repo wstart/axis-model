@@ -1,6 +1,6 @@
 {
   "name": "@axis-model/dsh-axis",
-  "description": "Axis Model 网页界面的品牌：侧栏与首屏的标志、页面标题、模型状态、模型的身份说明",
+  "description": "Axis Model 网页界面的品牌（侧栏与首屏的标志、页面标题、模型状态、模型的身份说明）与 MCP 服务器管理",
   "version": "1.0.0",
   "icon": "./icon.svg",
   "private": true,
@@ -9,6 +9,7 @@
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
+    "./mcp": "./lib/mcp.js",
     "./client": "./lib/client.js",
     "./package.json": "./package.json",
     "./locale/*.json": "./locale/*.json"
@@ -20,5 +21,9 @@
     "client": {
       "platform": "web"
     }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-mcp-client": "0.2.1-rc.5",
+    "@deepseek-ai/schemastery": "~3.18.5"
   }
 }

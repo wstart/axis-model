@@ -1,6 +1,6 @@
-# Axis Model 组合包：排在 dsh-web-app 之后。只管品牌：用本包的浏览器插件顶替官方品牌行，
-# 侧栏与首屏的标志换成 Axis；系统提示词的第一句换成 Axis 的身份（本包宿主半边加）。
-# 只用本机模型的限制在 lock.patch.yml，那份排在所有层之后。
+# Axis Model 组合包：排在 dsh-web-app 之后，管品牌与 MCP 服务器（最后一段）。品牌：用本包的
+# 浏览器插件顶替官方品牌行，侧栏与首屏的标志换成 Axis；系统提示词的第一句换成 Axis 的身份
+# （本包宿主半边加）。只用本机模型的限制在 lock.patch.yml，那份排在所有层之后。
 - id: ui-brand-official
   disabled: true
 
@@ -14,3 +14,11 @@
 - insert:
     - id: ui-brand-axis
       name: '@axis-model/dsh-axis'
+
+# MCP 服务器管理：配置是服务器列表，网页「设置 → MCP 服务器」读写它（存进 profile 的
+# cordis.patch.yml），宿主半边按列表接上各个服务器（lib/mcp.js）
+- insert:
+    - id: axis-mcp
+      name: '@axis-model/dsh-axis/mcp'
+      config:
+        servers: []

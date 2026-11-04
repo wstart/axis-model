@@ -32,7 +32,7 @@ from typing import Any
 PROFILE = "axis"
 # 每次启动 dsh 时重写的覆盖层，排在 profile 自己的配置之后
 OVERLAY = "axis.patch.yml"
-# Axis 的组合包（品牌）与只用本机模型的锁定补丁，随本服务的代码走
+# Axis 的组合包（品牌、MCP 服务器管理）与只用本机模型的锁定补丁，随本服务的代码走
 BUNDLE = Path(__file__).resolve().parent / "dsh-axis"
 BUNDLE_NAME = "@axis-model/dsh-axis"
 LOCK = BUNDLE / "lock.patch.yml"

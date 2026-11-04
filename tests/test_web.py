@@ -15,7 +15,9 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -533,5 +535,120 @@ def test_lock_holds_with_real_dsh(tmp_path):
     assert "outside" not in rows["llm-pi-ai"] and "process.env.AXIS_MODEL_URL" in rows["llm-pi-ai"]
     assert "provider: axis" in rows["agent-default-model"]
     assert "'@axis-model/dsh-axis'" in rows["ui-brand-axis"]
+    # MCP 服务器管理：网页「设置 → MCP 服务器」读写这一条
+    assert "'@axis-model/dsh-axis/mcp'" in rows["axis-mcp"]
     # 系统提示词不再自称 DeepSeek Harness（Axis 的身份由组合包的宿主半边加）
     assert "includeHarnessIdentity: false" in rows["system-prompt"]
+
+
+@pytest.mark.skipif(not (REAL_RUNTIME / "pkg").is_dir(), reason="没装 dsh（./install.sh 会装）")
+def test_bundle_peers_match_installed_dsh():
+    """组合包的宿主半边 import dsh 安装里的包：dsh 只给 profile 里的包解析它声明过的 peer，
+    版本要求还要满足，否则整个组合包（品牌、MCP 页面）都不加载。要求照抄 dsh 自己对这些包的
+    （dsh 没有锁版本，写死某个小版本的话，别的机器晚些装可能装到更新的）；升级 dsh 时一起改。"""
+    peers = json.loads((dsh_backend.BUNDLE / "package.json").read_text())["peerDependencies"]
+    dsh = REAL_RUNTIME / "pkg" / "lib" / "node_modules" / "@deepseek-ai" / "dsh"
+    deps = json.loads((dsh / "package.json").read_text())["dependencies"]
+    assert peers == {name: deps[name] for name in peers}
+
+
+# 最小的 MCP stdio 服务器：一行一个 JSON-RPC 消息，只有一个 echo 工具
+ECHO_MCP = r'''
+import { createInterface } from "node:readline";
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const m = JSON.parse(line);
+  if (m.method === "initialize") {
+    send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: m.params.protocolVersion,
+      capabilities: { tools: {} }, serverInfo: { name: "echo", version: "1.0.0" } } });
+  } else if (m.method === "tools/list") {
+    send({ jsonrpc: "2.0", id: m.id, result: { tools: [{ name: "echo", description: "Echo the text back.",
+      inputSchema: { type: "object", properties: { text: { type: "string" } } } }] } });
+  } else if (m.id !== undefined) {
+    send({ jsonrpc: "2.0", id: m.id, result: {} });
+  }
+});
+'''
+
+
+class McpHttp(BaseHTTPRequestHandler):
+    """最小的 MCP streamable-http 服务器：POST 一问一答回 JSON，只有一个 ping 工具。
+    收到的 Authorization 头记在 seen 里。"""
+    protocol_version = "HTTP/1.1"
+    seen: list[str] = []
+
+    def log_message(self, *a):
+        pass
+
+    def _reply(self, code: int, data: bytes = b""):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):                   # 不提供服务器推送的 SSE 流
+        self._reply(405)
+
+    def do_POST(self):
+        m = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.seen.append(self.headers.get("Authorization", ""))
+        if "id" not in m:
+            self._reply(202)
+            return
+        result = {}
+        if m["method"] == "initialize":
+            result = {"protocolVersion": m["params"]["protocolVersion"], "capabilities": {"tools": {}},
+                      "serverInfo": {"name": "web", "version": "1.0.0"}}
+        elif m["method"] == "tools/list":
+            result = {"tools": [{"name": "ping", "description": "Reply pong.",
+                                 "inputSchema": {"type": "object", "properties": {}}}]}
+        self._reply(200, json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": result}).encode())
+
+
+@pytest.mark.skipif(not (REAL_RUNTIME / "pkg").is_dir(), reason="没装 dsh（./install.sh 会装）")
+def test_mcp_servers_with_real_dsh(tmp_path, serve, fake_splash, monkeypatch):
+    """装好的真 dsh 起网页界面（home 在临时目录），profile 里配三个 MCP 服务器：本地命令和 HTTP
+    的都显示已连接和工具数（HTTP 的请求头带到了服务器），命令不存在的显示连接失败和原因。
+    看状态要先登录，同设置页的其他读写。"""
+    script = tmp_path / "echo.mjs"
+    script.write_text(ECHO_MCP)
+    web = ThreadingHTTPServer(("127.0.0.1", 0), McpHttp)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    port = serve(make_backend(fake_splash.port))
+    d = dsh_backend.Dsh(REAL_RUNTIME, free_port(), port, None, tmp_path / "login.url")
+    d.home = tmp_path / "home"
+    d._prepare()                        # 先建好 profile，再把 MCP 配置写进去
+    (d.home / "profiles" / "axis" / "cordis.patch.yml").write_text(
+        "- id: axis-mcp\n  config:\n    servers:\n"
+        f"      - name: echo\n        command: {json.dumps(str(d.node))}\n"
+        f"        args: [{json.dumps(str(script))}]\n"
+        "      - name: web\n        transport: streamable-http\n"
+        f"        url: http://127.0.0.1:{web.server_address[1]}/mcp\n"
+        "        headers: {Authorization: Bearer t0ken}\n"
+        "      - name: missing\n        command: /nonexistent/mcp-server\n")
+    monkeypatch.setattr(server, "WEB", d)
+    try:
+        d.start()
+        wait_state(d, "running", timeout=90)
+        assert call(port, "GET", "/api/axis-mcp/status")[0] == 401
+        login = d.login_file.read_text().strip()
+        code, r, _ = call(port, "GET", login[login.index("/?"):])
+        assert code == 303
+        cookie = "; ".join(v.split(";")[0] for k, v in r.getheaders() if k.lower() == "set-cookie")
+        deadline = time.time() + 30
+        while True:
+            code, _, out = call(port, "GET", "/api/axis-mcp/status", headers={"Cookie": cookie})
+            servers = {s["name"]: s for s in json.loads(out)["servers"]}
+            states = [servers[n]["state"] for n in ("echo", "web", "missing")]
+            if states == ["connected", "connected", "failed"] or time.time() > deadline:
+                break
+            time.sleep(0.5)
+        assert servers["echo"] == {"name": "echo", "state": "connected", "tools": 1}
+        assert servers["web"] == {"name": "web", "state": "connected", "tools": 1}
+        assert "Bearer t0ken" in McpHttp.seen
+        assert servers["missing"]["state"] == "failed" and "ENOENT" in servers["missing"]["error"]
+    finally:
+        d.stop()
+        web.shutdown()
+        web.server_close()
