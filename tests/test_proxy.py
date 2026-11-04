@@ -760,3 +760,25 @@ def test_warmup_prefill_counts_toward_prefill_speed(proxy, splash):
     assert (c["input_tokens"], c["cached_tokens"]) == (100, 90)        # 只记真实请求
     r = json.loads(request(proxy, "GET", "/stats")[1])["recent"]
     assert r["prefill_tps"] == round((10 + 10) / c["ttft"], 1)        # 预热与真实请求各未命中 10
+
+
+# ---------- 模型目录扫描卡住 ----------
+
+def test_stuck_model_scan_does_not_pile_up(proxy, monkeypatch):
+    """模型目录在桌面时，macOS 的授权没决定前读目录会一直卡着。同一时间只扫一份：后来的
+    请求等一会儿就回 503，而不是每次轮询都多卡住一个线程、占一个连接，直到文件描述符用光。"""
+    import server
+    gate = threading.Event()
+    monkeypatch.setattr(server, "MODEL_SCAN_WAIT", 0.3)
+    monkeypatch.setattr(backend, "discover_models", lambda roots: (gate.wait(10), [])[1])
+    first: list = []
+    t = threading.Thread(target=lambda: first.append(request(proxy, "GET", "/models/available")))
+    t.start()
+    time.sleep(0.2)
+    started = time.time()
+    code, out = request(proxy, "GET", "/models/available")
+    assert code == 503 and "还没完成" in json.loads(out)["error"] and time.time() - started < 3
+    gate.set()
+    t.join(5)
+    assert first[0][0] == 200 and json.loads(first[0][1])["models"] == []
+    assert request(proxy, "GET", "/models/available")[0] == 200       # 扫完就能再扫

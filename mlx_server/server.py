@@ -112,6 +112,11 @@ BRAND_FILES = {path: ((dsh_backend.BUNDLE / "public" / path[1:]).read_bytes(), c
 OWN_PATHS = ("/health", "/models", "/api/v0/models", "/stats", "/models/available",
              "/config", "/contexts", "/chat/completions", "/install", *BRAND_FILES)
 OWN_PREFIXES = ("/v1/", "/hub/", "/contexts/", "/model/")
+# 扫描模型目录同一时间只跑一份。目录在桌面时，macOS 的隐私授权没决定前（比如锁屏时）读目录
+# 会一直卡着；菜单栏每次轮询都来一个请求，每个都卡住一个线程、占一个连接，几小时就把文件
+# 描述符用光，整个服务连不上。后来的请求等 MODEL_SCAN_WAIT 秒拿不到就回 503
+MODEL_SCAN = threading.Lock()
+MODEL_SCAN_WAIT = 10
 # 转给网页界面的请求等响应头最多这么久：dsh 卡住时（比如读文件卡在 macOS 的授权上）浏览器
 # 拿到说明页，转发线程也不一直挂着。正常请求一两秒内就有响应头
 WEB_HEADER_TIMEOUT = 120
@@ -351,9 +356,16 @@ class Handler(BaseHTTPRequestHandler):
             st["log"] = backend.DOWNLOADER.tail_log() if backend.DOWNLOADER else ""
             self._json(st)
         elif path == "/models/available":
+            if not MODEL_SCAN.acquire(timeout=MODEL_SCAN_WAIT):
+                self._json({"error": "上一次扫描模型目录还没完成（读目录卡住了？），稍后再试"}, 503)
+                return
+            try:
+                models = backend.discover_models(backend.MODEL_ROOTS)
+            finally:
+                MODEL_SCAN.release()
             self._json({"current": ENGINE.model_id if ENGINE.ready else "",
                         "current_path": ENGINE.model_path if ENGINE.ready else "",
-                        "models": backend.discover_models(backend.MODEL_ROOTS)})
+                        "models": models})
         elif path == "/config":
             self._json(ENGINE.cfg.as_dict())
         elif path == "/install":
