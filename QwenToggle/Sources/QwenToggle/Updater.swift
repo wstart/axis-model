@@ -130,8 +130,11 @@ final class Updater: ObservableObject {
 
     private func startPolling() {
         progressTimer?.invalidate()
+        // 较旧的编译器（Command Line Tools 自带的 Swift 6.2 以前的版本）不许把 weak var 捕获进
+        // 并发执行的 Task，先在同步作用域取出强引用再用（同 SystemMonitor、MLXServerController）
         progressTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.pollProgress() }
+            guard let strongSelf = self else { return }
+            Task { @MainActor in strongSelf.pollProgress() }
         }
     }
 
@@ -263,8 +266,9 @@ final class Updater: ObservableObject {
     // MARK: - 更新
 
     /// 跑 update.sh。当普通子进程跑就行：脚本中途结束本应用时它不会被一起收掉（实测），
-    /// 本应用还在时也能直接知道它退出了
-    func update() {
+    /// 本应用还在时也能直接知道它退出了。force：失败后重试用——上次可能已经拉到最新、
+    /// 卡在编译或重启上，不带 --force 脚本会说「已是最新」直接结束，剩下的步骤永远补不上
+    func update(force: Bool = false) {
         guard available, !updating else { return }
         updating = true
         error = nil
@@ -273,7 +277,7 @@ final class Updater: ObservableObject {
         let repo = Self.repoDir
         let script = repo + "/update.sh"
         if FileManager.default.isExecutableFile(atPath: script) {
-            launch(script, args: [])
+            launch(script, args: force ? ["--force"] : [])
             return
         }
         // 引导：装本功能之前的版本里还没有 update.sh。先自己拉一次，

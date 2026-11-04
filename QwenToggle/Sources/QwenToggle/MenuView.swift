@@ -136,7 +136,7 @@ struct MenuView: View {
             if failed {
                 HStack(spacing: 8) {
                     Button("查看日志") { u.openLog() }
-                    Button("重试") { u.update() }
+                    Button("重试") { u.update(force: true) }
                         .buttonStyle(.borderedProminent)
                 }
                 .controlSize(.small)
@@ -318,12 +318,12 @@ struct MenuView: View {
 
 /// 面板标题：应用图标与名字，和访达里的图标、网页界面的标志是同一套
 struct PanelHeader: View {
-    var icon: NSImage = NSApp?.applicationIconImage ?? NSImage()
+    var icon: NSImage?          // 不给就用应用自己的图标（在 body 里取：旧 SDK 上默认值不在主线程隔离里）
     @State private var copied = false
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(nsImage: icon)
+            Image(nsImage: icon ?? NSApp.applicationIconImage)
                 .resizable()
                 .frame(width: 22, height: 22)
             VStack(alignment: .leading, spacing: 0) {
