@@ -116,6 +116,7 @@ class Dsh:
             print(f"[dsh] 新建 profile {PROFILE}", flush=True)
         bundle = self._copy_bundle()
         self._link_bundle(prof, bundle)
+        self._drop_copies(prof)
         cmd = [str(self.node), str(self.script), "--profile", PROFILE]
         if self.sessions:
             self.sessions.mkdir(parents=True, exist_ok=True)
@@ -164,6 +165,34 @@ class Dsh:
                 bundles.append(BUNDLE_NAME)
             # 与 dsh 自己写这份文件的格式相同：两格缩进，末尾换行
             path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+
+    def _drop_copies(self, prof: Path):
+        """删掉 profile 里另装的 dsh 自带包（cordis、dsh-tools、dsh-scope……）及对它们的依赖声明。
+        插件页或智能体用 pnpm 往 profile 里装 MCP 客户端之类时会把它们一起带进来；dsh 先加载
+        profile 里的那份，同一模块成了两份实例，会话范围对不上，工具都注册到了全局，从第二个
+        会话起新建就报 tool "subagent" is already registered。安装里本来就有，删掉不缺什么；
+        安装里没有的包（插件市场装的插件和它们的依赖）不动。"""
+        provided = self.script.parent.parent / "node_modules"
+        dropped = set()
+        copies = prof / "node_modules" / "@deepseek-ai"
+        for copy in copies.iterdir() if copies.is_dir() else []:
+            if (provided / "@deepseek-ai" / copy.name / "package.json").exists():
+                if copy.is_symlink():
+                    copy.unlink()
+                else:
+                    shutil.rmtree(copy)
+                dropped.add(f"@deepseek-ai/{copy.name}")
+        path = prof / "package.json"
+        manifest = json.loads(path.read_text())
+        deps = manifest.get("dependencies", {})
+        declared = [n for n in deps if n.startswith("@deepseek-ai/") and (provided / n / "package.json").exists()]
+        if declared:
+            for name in declared:
+                del deps[name]
+            path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+        if dropped or declared:
+            print(f"[dsh] profile 里另装了 dsh 自带的包（{'、'.join(sorted(dropped.union(declared)))}），"
+                  "会让新建会话失败，已删掉", flush=True)
 
     def start(self):
         """起子进程，不等就绪：打印出登录网址时 _pump 把状态置为 running。"""

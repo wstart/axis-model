@@ -226,7 +226,10 @@ claude
   说明下面有「运行 ./install.sh 重新安装」按钮，点了就在后台跑 install.sh 并显示输出，
   不用开终端。install.sh 另开会话运行，中途重启服务也不会被一起停掉
 - **配置**：第一次启动时用 dsh 的 web 模板新建 profile `axis`。网页上的设置存在它的
-  `cordis.patch.yml` 里，Axis 不覆盖；想恢复默认就删掉 `home/profiles/axis`，下次启动重建
+  `cordis.patch.yml` 里，Axis 不覆盖；想恢复默认就删掉 `home/profiles/axis`，下次启动重建。
+  插件页或智能体往 profile 里另装的 dsh 自带包（比如用 pnpm 装 MCP 客户端时带进来的
+  dsh-tools、dsh-scope），每次启动前自动删掉：dsh 会先加载 profile 里的那份，同一模块成了
+  两份，从第二个会话起新建就报 `tool "subagent" is already registered`
 - **Axis 品牌**：`mlx_server/dsh-axis/` 是一个 dsh 组合包，每次启动 dsh 前复制到
   `home/axis-bundle` 再链进 profile（插件页「已安装插件」里能看到它；用副本是因为仓库常在
   桌面，macOS 对桌面有隐私保护，运行时读那里会卡在授权上）。它占 dsh 留给品牌的插槽，侧栏

@@ -289,6 +289,41 @@ def test_new_profile_gets_bundle(make_dsh):
         dsh_backend.BUNDLE_NAME]
 
 
+def test_profile_copies_of_dsh_packages_are_removed(make_dsh, capsys):
+    """profile 里另装了一份 dsh 安装自带的包（插件页或智能体用 pnpm 装 MCP 客户端时会把 cordis、
+    dsh-tools、dsh-scope 等一起带进来）：dsh 先加载 profile 里的那份，同一模块两份实例，从第二个
+    会话起新建就报 tool "subagent" is already registered。启动前把这些副本连同依赖声明删掉；
+    安装里没有的包（插件市场装的插件、它们的依赖）和 Axis 组合包都不动。"""
+    d = make_dsh(4321, sessions=False)
+    provided = d.script.parent.parent / "node_modules" / "@deepseek-ai"
+    for name in ("dsh-tools", "dsh-scope", "cosmokit"):
+        (provided / name).mkdir(parents=True)
+        (provided / name / "package.json").write_text("{}")
+    prof = d.home / "profiles" / "axis"
+    modules = prof / "node_modules"
+    for name in ("@deepseek-ai/dsh-tools", "@deepseek-ai/dsh-scope", "@deepseek-ai/cosmokit",
+                 "@deepseek-ai/dsh-market-plugin", "user-plugin", "zod"):
+        (modules / name).mkdir(parents=True)
+        (modules / name / "package.json").write_text("{}")
+    (prof / "package.json").write_text(json.dumps({
+        "name": "dsh-profile-axis",
+        "dependencies": {"@deepseek-ai/dsh-tools": "0.2.1-rc.5", "@deepseek-ai/dsh-scope": "0.2.1-rc.5",
+                         "@deepseek-ai/dsh-market-plugin": "^1.0.0", "user-plugin": "^1.0.0"},
+        "dsh": {"profile": {"bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"]}}}))
+    d.start()
+    wait_state(d, "running")
+    assert json.loads((prof / "package.json").read_text())["dependencies"] == {
+        "@deepseek-ai/dsh-market-plugin": "^1.0.0", "user-plugin": "^1.0.0",
+        dsh_backend.BUNDLE_NAME: f"link:{d.home / dsh_backend.BUNDLE_COPY}"}
+    for name in ("dsh-tools", "dsh-scope", "cosmokit"):
+        assert not (modules / "@deepseek-ai" / name).exists(), name
+    for name in ("@deepseek-ai/dsh-market-plugin", "user-plugin", "zod"):
+        assert (modules / name / "package.json").exists(), name
+    assert (modules / dsh_backend.BUNDLE_NAME).is_symlink()
+    out = capsys.readouterr().out
+    assert "@deepseek-ai/dsh-tools" in out and "@deepseek-ai/cosmokit" in out
+
+
 def test_stop_kills_process_and_removes_login_file(make_dsh):
     d = make_dsh(4321)
     d.start()
