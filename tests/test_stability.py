@@ -51,6 +51,15 @@ def test_thinking_follows_panel_unless_request_sets_template_switch():
                             cfg, "/chat/completions")
     assert b["chat_template_kwargs"]["enable_thinking"] is True
 
+    # 顶层 enable_thinking 布尔值沿用给 kwargs，免得 splash 校验两者不一致而报 400
+    b = proxy.prepare_body({"messages": [], "enable_thinking": True}, cfg, "/chat/completions")
+    assert b["chat_template_kwargs"]["enable_thinking"] is True
+
+    # Qwen4 用 chat_template_kwargs.reasoning_effort 控档位，不能硬塞冲突的 enable_thinking
+    b = proxy.prepare_body({"messages": [], "chat_template_kwargs": {"reasoning_effort": "high"}},
+                            cfg, "/v1/messages")
+    assert b["chat_template_kwargs"] == {"reasoning_effort": "high", "preserve_thinking": True}
+
 
 # ---------- 转发与统计 ----------
 
@@ -93,6 +102,20 @@ def test_nonstream_is_recorded(proxy, path):
     assert (c["input_tokens"], c["cached_tokens"]) == (100, 90)
     _, full = request(proxy, "GET", f"/contexts/{c['id']}")
     assert json.loads(full)["raw_output"] == "Hello"
+
+
+def test_reasoning_effort_request_records_context_without_enable_thinking(proxy):
+    """客户端只传 chat_template_kwargs.reasoning_effort 时，记录上下文不能假设一定有 enable_thinking。"""
+    for effort, want in (("high", True), ("none", False)):
+        code, _ = request(proxy, "POST", "/v1/messages", {
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"reasoning_effort": effort},
+        })
+        assert code == 200
+        _, ctx = request(proxy, "GET", "/contexts")
+        cid = json.loads(ctx)["contexts"][-1]["id"]
+        _, full = request(proxy, "GET", f"/contexts/{cid}")
+        assert json.loads(full)["enable_thinking"] is want
 
 
 # ---------- 客户端断开后 splash 应停止生成 ----------

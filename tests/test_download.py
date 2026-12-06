@@ -197,3 +197,108 @@ def test_modelscope_unreachable_returns_none(monkeypatch):
     monkeypatch.setattr(hfgrab.urllib.request, "urlopen", down)
     monkeypatch.setattr(hfgrab.time, "sleep", lambda s: None)
     assert hfgrab.modelscope_files("o/r") is None
+
+
+# ---------- 断点续传不能把未下完的文件当成已完成 ----------
+
+def test_build_aria_input_does_not_skip_file_with_aria2_control(tmp_path):
+    """多段写到末尾分片时稀疏文件 st_size 会提前等于 f['size']，只要旁边还有 .aria2 控制文件就必须续传。"""
+    partial = tmp_path / "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf"
+    partial.write_bytes(b"\x00" * 1024)
+    partial.with_name(partial.name + ".aria2").write_bytes(b"ctrl")
+
+    sub = tmp_path / "tokenizer-compat"
+    sub.mkdir()
+    sub_partial = sub / "tokenizer.json"
+    sub_partial.write_bytes(b"{}")
+    sub_partial.with_name(sub_partial.name + ".aria2").write_bytes(b"ctrl")
+
+    done = tmp_path / "mmproj-Qwen4-35B-A3B-BF16.gguf"
+    done.write_bytes(b"x" * 512)
+
+    files = [
+        {"path": partial.name, "size": 1024},
+        {"path": "tokenizer-compat/tokenizer.json", "size": 2},
+        {"path": done.name, "size": 512},
+    ]
+    listing = hfgrab.build_aria_input("o/r", files, tmp_path, "main", False, None).read_text()
+    assert f"out={partial.name}" in listing
+    assert "out=tokenizer.json" in listing
+    assert f"out={done.name}" not in listing
+
+
+def test_download_retries_when_aria2_remains_above_995_percent(tmp_path, monkeypatch):
+    """哪怕已下超过 99.5%，只要目录里仍有 .aria2 且 aria2c 非零退出（如 Xet 签名过期 403/码 22），必须重试。"""
+    dest = tmp_path / "Qwen4-model"
+    dest.mkdir()
+    weight = dest / "model.safetensors"
+    weight.write_bytes(b"\x00" * 1000)
+    ctrl = dest / "model.safetensors.aria2"
+    ctrl.write_bytes(b"ctrl")
+
+    monkeypatch.setattr(hfgrab, "modelscope_files", lambda repo: {})
+    monkeypatch.setattr(hfgrab, "repo_info", lambda repo, is_dataset=False: {
+        "id": repo, "downloads": 0, "sha": "main",
+        "files": [{"path": "model.safetensors", "size": 1000, "sha256": None}],
+        "total": 1000,
+    })
+    monkeypatch.setattr(hfgrab.time, "sleep", lambda s: None)
+    monkeypatch.setattr(hfgrab, "dir_size", lambda p: 996 if ctrl.exists() else 1000)
+
+    runs = []
+
+    class _Proc:
+        def __init__(self, rc):
+            self.returncode = rc
+
+        def poll(self):
+            return self.returncode
+
+    def fake_run_aria(listing, d, threads, jobs):
+        runs.append(listing.read_text())
+        if len(runs) == 1:
+            return _Proc(22)        # 首次模拟 HTTP 403，.aria2 仍在
+        ctrl.unlink()               # 重试后下完并清掉 .aria2
+        return _Proc(0)
+
+    monkeypatch.setattr(hfgrab, "run_aria", fake_run_aria)
+    rc = hfgrab.download("o/Qwen4-model", tmp_path, threads=1, jobs=1,
+                         is_dataset=False, token=None, stall_limit=10, max_restarts=2)
+    assert rc == 0
+    assert len(runs) == 2
+    assert "out=model.safetensors" in runs[0] and "out=model.safetensors" in runs[1]
+
+
+def test_hub_downloader_status_rejects_non_zero_or_leftover_aria2(tmp_path, monkeypatch):
+    """哪怕进度已达 98%，只要 hfgrab 非零退出或 .aria2 还在，Downloader 不能标为 done。"""
+    dest = tmp_path / "Qwen4-model"
+    dest.mkdir()
+    ctrl = dest / "weight.gguf.aria2"
+    ctrl.write_bytes(b"ctrl")
+
+    dl = hub.Downloader(str(tmp_path))
+    monkeypatch.setattr(dl, "_dir_gb", lambda p: 43.0)
+
+    class _Proc:
+        def __init__(self, rc):
+            self.returncode = rc
+
+        def poll(self):
+            return self.returncode
+
+    dl.proc = _Proc(1)
+    dl.state = {"status": "running", "repo": "o/Qwen4-model", "dest": str(dest),
+                "total_gb": 43.65, "started": time.time() - 10,
+                "last_size": 0, "last_change": time.time()}
+    assert dl.status()["status"] == "stopped"
+
+    # 即使返回码 0，只要残留 .aria2 也不算 done
+    dl.proc = _Proc(0)
+    dl.state["status"] = "running"
+    assert dl.status()["status"] == "stopped"
+
+    # 清掉 .aria2 且返回码 0 才算 done（即使 total_gb 尚未回填为 0）
+    ctrl.unlink()
+    dl.state["status"] = "running"
+    dl.state["total_gb"] = 0.0
+    assert dl.status()["status"] == "done"

@@ -93,7 +93,7 @@ def inspect_model_dir(path: str) -> dict[str, Any]:
         arch = meta.get("general.architecture", "?")
         # 文件名去掉模型名就是量化版本：Qwen3.8-27B-UD-Q4_K_XL.gguf → UD-Q4_K_XL
         stem = splash_backend.SPLIT_GGUF.sub("", parts[0].name).removesuffix(".gguf")
-        base = meta.get("general.basename") or ""
+        base = meta.get("general.basename") or meta.get("general.name") or ""
         ne = meta.get(f"{arch}.expert_count")
         info.update(shards=len(parts), arch=arch, model_type=arch,
                     quant=stem.removeprefix(base + "-") if base else stem,
@@ -108,9 +108,9 @@ def inspect_model_dir(path: str) -> dict[str, Any]:
         info["model_type"] = cfg.get("model_type")
         q = cfg.get("quantization") or {}
         info["quant"] = f"{q.get('bits')}bit" if q.get("bits") else "未量化(bf16/fp16)"
-        ne = t.get("num_experts") or t.get("num_local_experts")
+        ne = t.get("num_experts") or t.get("num_local_experts") or t.get("n_routed_experts")
         info["moe"] = f"{ne}专家/激活{t.get('num_experts_per_tok')}" if ne else "dense"
-        info["context"] = t.get("max_position_embeddings")
+        info["context"] = t.get("max_position_embeddings") or t.get("model_max_length")
     except Exception as e:  # noqa: BLE001
         info["warning"] = f"config.json 解析失败：{e}"
     return info

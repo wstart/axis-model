@@ -120,7 +120,7 @@ fi
 
 # ---------- 2. 推理引擎 ----------
 say "检查推理引擎 splash"
-SPLASH_MIN="1.4.0"
+SPLASH_MIN="1.7.7"
 SPLASH_ENGINE="/opt/homebrew/opt/splash/libexec/engine/splash"
 splash_ver() {
     [[ -x "$SPLASH_ENGINE" ]] || return 0

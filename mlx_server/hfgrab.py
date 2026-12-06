@@ -144,7 +144,7 @@ def gguf_variants(files: list[dict]) -> dict[str, list[dict]]:
     只能下其中一个。根目录的每个 .gguf 是一个版本，版本名是去掉所有版本共有的
     模型名之后的部分（Qwen3.8-27B-UD-Q4_K_XL.gguf → UD-Q4_K_XL，与 splash 的
     OWNER/REPO:VARIANT 写法一致）；子目录里的分片（BF16/…-00001-of-00002.gguf）
-    合成一个版本，以目录名为名。视觉投影（mmproj）、imatrix 校准数据、
+    合成一个版本，以目录名为名。视觉投影（mmproj）、imatrix 校准数据、LoRA 适配器、
     MTP/ 下的推测解码头都不是版本。
     """
     root: dict[str, list[dict]] = {}
@@ -152,12 +152,16 @@ def gguf_variants(files: list[dict]) -> dict[str, list[dict]]:
     for f in files:
         p = f["path"]
         name = p.rsplit("/", 1)[-1]
-        if (not name.endswith(".gguf") or "mmproj" in name.lower()
-                or name.lower().startswith("imatrix")):
+        if not name.endswith(".gguf"):
+            continue
+        stem = name[:-5].lower()
+        if ("mmproj" in stem or stem.startswith(("imatrix", "mtp-"))
+                or stem.endswith((".imatrix", "-imatrix", ".lora", "-lora"))):
             continue
         if "/" not in p:
             root.setdefault(SPLIT_GGUF.sub("", name).removesuffix(".gguf"), []).append(f)
-        elif p.count("/") == 1 and SPLIT_GGUF.search(name) and p.split("/")[0].lower() != "mtp":
+        elif (p.count("/") == 1 and SPLIT_GGUF.search(name)
+              and p.split("/")[0].lower() not in ("mtp", "lora")):
             out.setdefault(p.split("/")[0], []).append(f)
     if root:
         words = [stem.split("-") for stem in root]
@@ -169,8 +173,8 @@ def gguf_variants(files: list[dict]) -> dict[str, list[dict]]:
 
 
 def gguf_mmproj(files: list[dict]) -> dict | None:
-    """根目录的视觉投影：有 BF16 用 BF16，否则 F16。splash 只认这类不量化的投影。"""
-    for want in ("BF16", "F16"):
+    """根目录的视觉投影：按 BF16、F32、F16 顺序挑。splash 只认这类不量化的投影。"""
+    for want in ("BF16", "F32", "F16"):
         for f in files:
             p = f["path"]
             if ("/" not in p and p.endswith(".gguf") and "mmproj" in p.lower()
@@ -272,7 +276,8 @@ def build_aria_input(repo: str, files: list[dict], dest: Path,
         # 8-bit/ 4-bit/ 这样的子目录里，只取其一时要摊平成标准模型目录，
         # 否则 mlx 找不到 config.json。
         out = dest / f.get("local", rel)
-        if out.exists() and f["size"] and out.stat().st_size == f["size"]:
+        ctrl = out.with_name(out.name + ".aria2")
+        if out.exists() and not ctrl.exists() and f["size"] and out.stat().st_size == f["size"]:
             continue                                   # 已完整，跳过
         url = f.get("url") or f"{MIRROR}/{kind}{repo}/resolve/{revision}/{urllib.parse.quote(rel)}"
         lines.append(url)
@@ -391,7 +396,7 @@ def download(repo: str, dest_root: Path, *, threads: int, jobs: int,
     # 不同）。此时按大小不符去「续传」，等于拿远端数据往本地分片上覆盖，
     # 结果是两边都不成立——一个能用的模型就这么没了。宁可停下来让人决定。
     if dest.is_dir() and (dest / "config.json").exists() \
-            and not list(dest.glob("*.aria2")):          # 有 .aria2 说明是我们自己下了一半
+            and not any(dest.rglob("*.aria2")):          # 有 .aria2 说明是我们自己下了一半
         local = {f.name: f.stat().st_size for f in dest.iterdir() if f.is_file()}
         conflict = [f["local"] if "local" in f else f["path"]
                     for f in info["files"]
@@ -464,7 +469,8 @@ def download(repo: str, dest_root: Path, *, threads: int, jobs: int,
         if proc.poll() is not None:
             code = proc.returncode
             size = dir_size(dest)
-            if info["total"] and size >= info["total"] * 0.995:
+            if (not any(dest.rglob("*.aria2"))
+                    and info["total"] and size >= info["total"] * 0.995):
                 break
             if code == 0:
                 break

@@ -81,7 +81,8 @@ def engine_stats(st: dict[str, Any] | None) -> dict[str, Any]:
     """splash 当前在忙什么、能接多长的上下文、机器热不热。splash 不可用时为空值。"""
     st = st or {}
     return {
-        "context_limit": st.get("maximum_context_tokens"),
+        "context_limit": st.get("maximum_context_tokens") or (
+            st.get("capabilities") or {}).get("max_context_tokens"),
         "active": [{"phase": r.get("phase"),
                     "prompt_tokens": r.get("prompt_tokens"),
                     "prompt_processed": r.get("prompt_processed"),
@@ -885,7 +886,10 @@ class Handler(BaseHTTPRequestHandler):
             "stream": stream,
             "stop_reason": tap.stop,
             "sampling": {k: body.get(k) for k in ("temperature", "top_p", "top_k")},
-            "enable_thinking": body["chat_template_kwargs"]["enable_thinking"],
+            "enable_thinking": (body.get("chat_template_kwargs") or {}).get(
+                "enable_thinking",
+                (body.get("chat_template_kwargs") or {}).get("reasoning_effort") not in (
+                    None, "none", "off")),
         })
         print(f"[请求] in={tap.in_tok} (缓存{tap.cached}) out={tap.out_tok} "
               f"{elapsed:.1f}s {tap.out_tok / elapsed if elapsed else 0:.1f}tok/s "

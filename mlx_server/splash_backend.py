@@ -19,7 +19,6 @@ splash（github.com/incoai/splash）是 Apple Silicon 上的推理引擎，靠 D
 from __future__ import annotations
 
 import json
-import math
 import os
 import re
 import shlex
@@ -69,21 +68,19 @@ def _python(code: str, *args: str, timeout: float) -> subprocess.CompletedProces
 
 # 分片 GGUF 的文件名：NAME-00001-of-00003.gguf
 SPLIT_GGUF = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
-# 所装 splash 能加载的 GGUF 文本架构 → 它从文件头推出的 config 里的 model_type
-# （1.4.0 的 install/gguf.py ARCHITECTURES）。splash 新增架构时这里要跟着加。
-GGUF_ARCHS = {"qwen35": "qwen3_5_text", "qwen35moe": "qwen3_5_moe_text",
-              "qwen4exp": "qwen4_exp_text"}
 # general.file_type 里的整模型未量化类型（llama.cpp 的 ALL_F32 / MOSTLY_F16 / MOSTLY_BF16）
 FULL_PRECISION = {0: "F32", 1: "F16", 32: "BF16"}
-# MLX 模型能看图要两样：图像预处理配置，以及权重里的视觉塔
+# MLX 模型能看图要两样：图像预处理配置（Inkling 2 可省略），以及权重里的视觉塔
 PROCESSOR_FILES = ("preprocessor_config.json", "processor_config.json")
-VISION_TOWER = ("vision_tower.", "model.visual.")
+VISION_TOWER = ("vision_tower.", "model.visual.", "model.vision_tower.")
 
 
 def _gguf_target(f: Path) -> bool:
-    """是不是模型本体：视觉投影（mmproj）与 imatrix 校准数据也是 .gguf，但不是模型。"""
-    name = f.name.lower()
-    return "mmproj" not in name and not name.startswith("imatrix")
+    """是不是模型本体：视觉投影（mmproj）、imatrix 校准数据、MTP 头与 LoRA 适配器也是 .gguf，但不是模型。"""
+    stem = f.stem.lower()
+    return ("mmproj" not in stem
+            and not stem.startswith(("imatrix", "mtp-"))
+            and not stem.endswith((".imatrix", "-imatrix", ".lora", "-lora")))
 
 
 def model_format(model_dir: Path) -> str:
@@ -115,10 +112,10 @@ def gguf_files(model_dir: Path) -> tuple[list[Path], Path | None]:
             range(1, int(split[0].group(2)) + 1)):
         raise SplashError(f"GGUF 分片不全：目录里只有 {len(parts)} 片，"
                           f"应有 {int(split[0].group(2))} 片")
-    # splash 认 BF16、F32、F16 精度的投影，按这个顺序挑
-    rank = {"BF16": 0, "F32": 1, "F16": 2}
+    # splash 认 BF16、F32、F16 精度的投影，Inkling-2-Mini 还认 Q8_0，按这个顺序挑
+    rank = {"BF16": 0, "F32": 1, "F16": 2, "Q8_0": 3}
     projector = min(projectors, default=None, key=lambda f: min(
-        [rank[w] for w in f.stem.upper().split("-") if w in rank] or [3]))
+        [rank[w] for w in f.stem.upper().split("-") if w in rank] or [4]))
     return parts, projector
 
 
@@ -164,46 +161,44 @@ def gguf_header(path: Path) -> tuple[dict[str, Any], dict[str, int]]:
     return meta, arrays
 
 
-def _gguf_family(target: Path) -> str:
-    """GGUF 的家族：按 splash 安装器的做法（install/gguf.py 的 model_config 与
-    scalar_metadata）从文件头推出 config 与元数据，交给引擎同一个 model-check。
-    安装器那几个函数不是公开接口，这里用标准库照做，引擎检查本身仍是 splash 的。"""
-    meta, arrays = gguf_header(target)
-    arch = meta.get("general.architecture")
-    if arch not in GGUF_ARCHS:
-        raise SplashError(f"splash 不支持这个模型：GGUF 架构 {arch}"
-                          f"（支持 {', '.join(GGUF_ARCHS)}）")
-    if meta.get("general.file_type") in FULL_PRECISION:
-        raise SplashError(f"这是整模型 {FULL_PRECISION[meta['general.file_type']]} 的 GGUF（未量化），"
-                          "splash 只加载量化的 GGUF，请换一个量化版本")
-    a = arch + "."
+def _gguf_family(parts: Path | list[Path]) -> str:
+    """GGUF 的家族：用 splash 自己的 install.gguf 从文件头推出 config.json 并校验量化，
+    再用符号链接把 GGUF 分片挂进目录交给引擎的 model-check 判定家族。"""
+    if isinstance(parts, Path):
+        parts = [parts]
+    if not PYTHON.exists():
+        raise SplashError(INSTALL_HINT)
+    script = (
+        "import json, sys\n"
+        "from install import gguf, models\n"
+        f"full = {FULL_PRECISION!r}\n"
+        "try:\n"
+        "    headers = [gguf.Metadata(p, tensors=True) for p in sys.argv[1:]]\n"
+        "    ft = headers[0].values.get('general.file_type')\n"
+        "    if not any(h.tensors for h in headers) and ft in full:\n"
+        "        raise models.ModelError("
+        "f'这是整模型 {full[ft]} 的 GGUF（未量化），splash 只加载量化的 GGUF，请换一个量化版本')\n"
+        "    gguf.require_quantized(headers)\n"
+        "    print(json.dumps(gguf.model_config(headers[0])))\n"
+        "except models.ModelError as e:\n"
+        "    sys.exit(str(e))"
+    )
+    r = _python(script, *(str(p) for p in parts), timeout=30)
+    if r.returncode:
+        reason = (r.stderr or r.stdout).strip().removeprefix("error: ")
+        raise SplashError(f"splash 不支持这个模型：{reason or f'退出码 {r.returncode}'}")
     try:
-        text = {"hidden_size": meta[a + "embedding_length"],
-                "max_position_embeddings": meta[a + "context_length"],
-                "num_attention_heads": meta[a + "attention.head_count"],
-                "num_key_value_heads": meta[a + "attention.head_count_kv"],
-                "head_dim": meta[a + "attention.key_length"],
-                # MTP 层不加载，不算在层数里
-                "num_hidden_layers": meta[a + "block_count"] - meta.get(a + "nextn_predict_layers", 0),
-                "model_type": GGUF_ARCHS[arch],
-                "vocab_size": arrays["tokenizer.ggml.tokens"]}
-    except KeyError as e:
-        raise SplashError(f"splash 不支持这个模型：GGUF 缺少元数据 {e.args[0]}")
-    config = {"model_type": GGUF_ARCHS[arch].removesuffix("_text"), "text_config": text}
-    # 引擎要区分整数、浮点、字符串：整数（含布尔）一律按无符号 64 位
-    typed: dict[str, dict[str, Any]] = {"unsigned": {}, "float": {}, "string": {}}
-    for k, v in meta.items():
-        if isinstance(v, int):
-            typed["unsigned"][k] = v % (1 << 64)
-        elif isinstance(v, float) and math.isfinite(v):
-            typed["float"][k] = v
-        elif isinstance(v, str):
-            typed["string"][k] = v
+        config = json.loads(r.stdout)
+    except ValueError:
+        raise SplashError("splash 不支持这个模型：GGUF 配置解析失败")
     with tempfile.TemporaryDirectory(prefix="axis-gguf-") as tmp:
-        cfg, md = Path(tmp) / "config.json", Path(tmp) / "gguf-metadata.json"
+        cfg = Path(tmp) / "config.json"
+        headers_dir = Path(tmp) / "target"
+        headers_dir.mkdir()
         cfg.write_text(json.dumps(config))
-        md.write_text(json.dumps(typed))
-        return _model_check("gguf", "none", str(cfg), str(md))
+        for p in parts:
+            (headers_dir / p.name).symlink_to(p.absolute())
+        return _model_check("gguf", "none", str(cfg), str(headers_dir))
 
 
 def _model_check(*args: str) -> str:
@@ -221,7 +216,7 @@ def family(model_dir: Path) -> str:
     """splash 引擎判定的模型家族，如 Qwen3.6-35B-A3B；不支持时抛出它给的原因。"""
     parts, _ = gguf_files(model_dir)
     if parts:
-        return _gguf_family(parts[0])
+        return _gguf_family(parts)
     return _model_check("mlx-affine", "none", str(model_dir / "config.json"))
 
 
@@ -264,18 +259,30 @@ def model_files(model_dir: Path) -> tuple[Path, Path | None, bool]:
     missing = sorted(shards - {f.name for f in model_dir.glob("*.safetensors")})
     if missing:
         raise SplashError(f"缺少 {len(missing)} 个权重分片（如 {missing[0]}），下载不完整")
-    # 只有预处理配置、权重里却没有视觉塔的，按视觉加载必失败
-    vision = (any((model_dir / f).exists() for f in PROCESSOR_FILES)
+    # Inkling-2-Mini 的图像处理器全是类默认值，MLX 转换版常不写 preprocessor_config.json；
+    # 其他家族只有预处理配置、权重里却没有视觉塔的，按视觉加载必失败
+    vc = cfg.get("vision_config")
+    defaulted_proc = (
+        str(cfg.get("model_type", "")).startswith("inkling2")
+        or (isinstance(vc, dict) and vc.get("model_type") == "inkling2_vision")
+    )
+    vision = ((defaulted_proc or any((model_dir / f).exists() for f in PROCESSOR_FILES))
               and any(n.startswith(VISION_TOWER) for n in names))
     return model_dir, None, vision
 
 
 _DRAFT_REPOS: dict[str, str | None] | None = None
-# 读不到所装 splash 的登记时用这张表（1.4.0 的 install/families.py）。那个模块不是
+# 读不到所装 splash 的登记时用这张表（1.7.7 的 install/families.py）。那个模块不是
 # splash 的公开接口，升级后可能改名；读不到就不能找草稿，整个服务都加载不了模型。
-KNOWN_DRAFTS = {"Qwen3.8-27B": "incoai/Qwen3.8-27B-DFlash2",
-                "Qwen3.6-35B-A3B": "incoai/Qwen3.6-35B-A3B-DFlash2",
-                "Qwen3.8-Flash-Next": "incoai/Qwen3.8-Flash-Next-DFlash2"}
+KNOWN_DRAFTS = {
+    "Qwen3.8-27B": "incoai/Qwen3.8-27B-DFlash2",
+    "Qwen3.6-35B-A3B": "incoai/Qwen3.6-35B-A3B-DFlash2",
+    "Qwen3.5-122B-A10B": "incoai/Ornith-1.5-122B-DFlash2",
+    "Qwen3.8-Flash-Next": "incoai/Qwen3.8-Flash-Next-DFlash2",
+    "Qwen4-35B-A3B": "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "Flint": "incoai/Flint-DFlash2",
+    "Inkling-2-Mini": "incoai/Inkling-2-Mini-DFlash2",
+}
 
 
 def draft_repo(fam: str) -> str | None:

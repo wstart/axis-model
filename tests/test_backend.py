@@ -39,8 +39,9 @@ def make_model(root: Path, name: str, config: dict | None = None) -> Path:
     return d
 
 
-def write_gguf(path: Path, meta: dict, strings: dict | None = None, ints: dict | None = None):
-    """写一个只有文件头的 GGUF v3：标量元数据、字符串数组、uint32 数组。"""
+def write_gguf(path: Path, meta: dict, strings: dict | None = None, ints: dict | None = None,
+               tensors: list[tuple[str, int, tuple[int, ...]]] | None = None):
+    """写一个只有文件头的 GGUF v3：标量元数据、字符串数组、uint32 数组与可选张量表头。"""
     def s(x: str) -> bytes:
         b = x.encode()
         return struct.pack("<Q", len(b)) + b
@@ -49,6 +50,8 @@ def write_gguf(path: Path, meta: dict, strings: dict | None = None, ints: dict |
     for k, v in meta.items():
         if isinstance(v, str):
             kv += s(k) + struct.pack("<I", 8) + s(v)
+        elif isinstance(v, bool):
+            kv += s(k) + struct.pack("<I?", 7, v)
         elif isinstance(v, float):
             kv += s(k) + struct.pack("<If", 6, v)
         else:
@@ -57,8 +60,12 @@ def write_gguf(path: Path, meta: dict, strings: dict | None = None, ints: dict |
         kv += s(k) + struct.pack("<IIQ", 9, 8, len(items)) + b"".join(s(i) for i in items)
     for k, items in (ints or {}).items():
         kv += s(k) + struct.pack("<IIQ", 9, 4, len(items)) + struct.pack(f"<{len(items)}I", *items)
+    ts = b""
+    for name, kind, extents in (tensors or []):
+        ts += (s(name) + struct.pack("<I", len(extents))
+               + struct.pack(f"<{len(extents)}Q", *extents) + struct.pack("<IQ", kind, 0))
     n = len(meta) + len(strings or {}) + len(ints or {})
-    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, n) + kv)
+    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, len(tensors or []), n) + kv + ts)
 
 
 QWEN35 = {"general.architecture": "qwen35", "general.basename": "Qwen3.8-27B",
@@ -67,15 +74,24 @@ QWEN35 = {"general.architecture": "qwen35", "general.basename": "Qwen3.8-27B",
           "qwen35.attention.head_count": 24, "qwen35.attention.head_count_kv": 4,
           "qwen35.attention.key_length": 256, "qwen35.rope.freq_base": 1e7}
 
+QWEN4EXP = {"general.architecture": "qwen4exp", "general.name": "Qwen4-35B-A3B-Uncensored",
+            "general.file_type": 17, "qwen4exp.block_count": 41, "qwen4exp.nextn_predict_layers": 1,
+            "qwen4exp.context_length": 1048576, "qwen4exp.embedding_length": 2048,
+            "qwen4exp.attention.head_count": 16, "qwen4exp.attention.head_count_kv": 2,
+            "qwen4exp.attention.key_length": 256, "qwen4exp.expert_count": 256,
+            "qwen4exp.expert_used_count": 8}
+
 
 def make_gguf_model(root: Path, name: str, meta: dict | None = None,
-                    files: tuple[str, ...] = ("Qwen3.8-27B-UD-Q4_K_XL.gguf",)) -> Path:
+                    files: tuple[str, ...] = ("Qwen3.8-27B-UD-Q4_K_XL.gguf",),
+                    tensors: list[tuple[str, int, tuple[int, ...]]] | None = None) -> Path:
     d = root / name
     d.mkdir(parents=True)
     for f in files:
         write_gguf(d / f, QWEN35 if meta is None else meta,
                    strings={"tokenizer.ggml.tokens": ["a", "b", "c"]},
-                   ints={"tokenizer.ggml.token_type": [1, 1, 3]})
+                   ints={"tokenizer.ggml.token_type": [1, 1, 3]},
+                   tensors=tensors)
     return d
 
 
@@ -164,14 +180,22 @@ def unsloth_files() -> list[dict]:
 
 def test_gguf_variants_are_named_like_splash():
     """版本名去掉公共的模型名（与 splash 的 :VARIANT 一致）；子目录分片合成一个版本；
-    mmproj、imatrix、MTP/ 都不是版本。"""
-    v = hfgrab.gguf_variants(unsloth_files())
+    mmproj、imatrix、LoRA、MTP/ 都不是版本。"""
+    extra = unsloth_files() + [
+        {"path": "Qwen3.8-27B-Uncensored-LoRA.gguf", "size": 107_000_000, "sha256": "a" * 64},
+        {"path": "Qwen3.8-27B.lora.gguf", "size": 50_000_000, "sha256": "b" * 64},
+        {"path": "Qwen3.8-27B-imatrix.gguf", "size": 10_000_000, "sha256": "c" * 64},
+        {"path": "LoRA/Qwen3.8-27B-LoRA-00001-of-00002.gguf", "size": 50_000_000, "sha256": "d" * 64},
+    ]
+    v = hfgrab.gguf_variants(extra)
     assert sorted(v) == ["BF16", "Q4_0", "Q8_0", "UD-IQ1_M", "UD-Q4_K_XL"]
     assert [f["path"] for f in v["BF16"]] == ["BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf",
                                               "BF16/Qwen3.8-27B-BF16-00002-of-00002.gguf"]
     assert hfgrab.gguf_mmproj(unsloth_files())["path"] == "mmproj-BF16.gguf"
     no_bf16 = [f for f in unsloth_files() if f["path"] != "mmproj-BF16.gguf"]
     assert hfgrab.gguf_mmproj(no_bf16)["path"] == "mmproj-F16.gguf"
+    assert hfgrab.gguf_mmproj([{"path": "mmproj-Qwen4-35B-A3B-BF16.gguf", "size": 1}])["path"] == (
+        "mmproj-Qwen4-35B-A3B-BF16.gguf")
     # 只有一个版本的仓库：公共部分就是整个名字，留最后一节
     assert list(hfgrab.gguf_variants([{"path": "Foo-7B-Q4_K_M.gguf", "size": 1}])) == ["Q4_K_M"]
 
@@ -188,6 +212,19 @@ def test_resolve_lists_gguf_variants(monkeypatch):
     assert [v["size_gb"] for v in info["variants"]] == sorted(v["size_gb"] for v in info["variants"])
     # 选定版本后体积 = 该版本 + 视觉投影，与实际下载一致
     assert hub.repo_info("unsloth/Qwen3.8-27B-GGUF", variant="UD-Q4_K_XL")["size_gb"] == 18.49
+
+    # Qwen4 仓库里附带的独立 LoRA GGUF 不能出现在变体列表里
+    qwen4_files = [
+        {"path": "Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf", "size": 37_000_000_000},
+        {"path": "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf", "size": 24_000_000_000},
+        {"path": "Qwen4-35B-A3B-Uncensored-LoRA.gguf", "size": 107_000_000},
+        {"path": "mmproj-Qwen4-35B-A3B-BF16.gguf", "size": 900_000_000},
+    ]
+    monkeypatch.setattr(hfgrab, "repo_info", lambda repo: {"files": qwen4_files, "downloads": 10})
+    q4_info = hub.repo_info("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF")
+    assert [v["name"] for v in q4_info["variants"]] == ["Q4_K_M", "AD-Q5_K_M"]
+    assert q4_info["mmproj"] == "mmproj-Qwen4-35B-A3B-BF16.gguf"
+    assert hub.repo_info("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF", variant="AD-Q5_K_M")["size_gb"] == 37.9
 
     monkeypatch.setattr(hfgrab, "repo_info", lambda repo: {"files": [
         {"path": "config.json", "size": 1}, {"path": "model.safetensors", "size": 2}], "downloads": 0})
@@ -318,9 +355,18 @@ def test_downloader_passes_variant(tmp_path, monkeypatch):
 def test_gguf_dir_detection(tmp_path):
     d = make_gguf_model(tmp_path, "single", files=("Qwen3.8-27B-UD-Q4_K_XL.gguf",
                                                    "mmproj-F16.gguf", "mmproj-BF16.gguf",
-                                                   "imatrix_unsloth.gguf"))
+                                                   "mmproj-Q8_0.gguf", "imatrix_unsloth.gguf",
+                                                   "Qwen3.8-27B-imatrix.gguf",
+                                                   "mtp-Qwen3.8-27B.gguf",
+                                                   "Qwen3.8-27B-Uncensored-LoRA.gguf",
+                                                   "Qwen3.8-27B.lora.gguf"))
     assert splash_backend.model_format(d) == "gguf"
     assert splash_backend.gguf_files(d) == ([d / "Qwen3.8-27B-UD-Q4_K_XL.gguf"], d / "mmproj-BF16.gguf")
+
+    d_q8 = make_gguf_model(tmp_path, "inkling-q8", files=("Inkling-2-Mini-Q4_K_M.gguf",
+                                                          "mmproj-Q8_0.gguf"))
+    assert splash_backend.gguf_files(d_q8) == ([d_q8 / "Inkling-2-Mini-Q4_K_M.gguf"],
+                                               d_q8 / "mmproj-Q8_0.gguf")
 
     d = make_gguf_model(tmp_path, "split", files=("M-BF16-00002-of-00002.gguf", "M-BF16-00001-of-00002.gguf"))
     assert [f.name for f in splash_backend.gguf_files(d)[0]] == [
@@ -337,33 +383,87 @@ def test_gguf_dir_detection(tmp_path):
     d = make_gguf_model(tmp_path, "proj-only", files=("mmproj-BF16.gguf",))
     assert splash_backend.model_format(d) == ""
 
+    d_lora = make_gguf_model(tmp_path, "lora-only", files=("Qwen4-35B-A3B-Uncensored-LoRA.gguf",))
+    assert splash_backend.model_format(d_lora) == ""
+
+
+def test_gguf_family_passes_config_and_headers_dir_to_engine_check(tmp_path, monkeypatch):
+    """splash 1.7.7 的 GGUF model-check 契约：第 3 个参数是 config.json，第 4 个参数是放有全部分片软链的目录。"""
+    seen = {}
+
+    def fake_python(code, *args, timeout):
+        seen["py_args"] = args
+        return subprocess.CompletedProcess([], 0, stdout=json.dumps({"model_type": "qwen4_exp"}), stderr="")
+
+    def check(*args):
+        seen["args"] = args
+        seen["config"] = json.loads(Path(args[2]).read_text())
+        seen["links"] = {p.name: p.resolve() for p in sorted(Path(args[3]).iterdir())}
+        return "Qwen4-35B-A3B"
+
+    monkeypatch.setattr(splash_backend, "PYTHON", Path(__file__))   # exists() 为真
+    monkeypatch.setattr(splash_backend, "_python", fake_python)
+    monkeypatch.setattr(splash_backend, "_model_check", check)
+    d = make_gguf_model(tmp_path, "q4split", meta=QWEN4EXP,
+                        files=("M-Q4-00001-of-00002.gguf", "M-Q4-00002-of-00002.gguf"))
+    assert splash_backend.family(d) == "Qwen4-35B-A3B"
+    assert seen["py_args"] == (str(d / "M-Q4-00001-of-00002.gguf"), str(d / "M-Q4-00002-of-00002.gguf"))
+    assert seen["args"][:2] == ("gguf", "none")
+    assert Path(seen["args"][3]).name == "target"
+    assert seen["config"] == {"model_type": "qwen4_exp"}
+    assert seen["links"] == {
+        "M-Q4-00001-of-00002.gguf": (d / "M-Q4-00001-of-00002.gguf").resolve(),
+        "M-Q4-00002-of-00002.gguf": (d / "M-Q4-00002-of-00002.gguf").resolve(),
+    }
+
 
 def test_gguf_family_goes_through_engine_check(tmp_path, monkeypatch):
-    """GGUF 没有 config.json：按 splash 安装器的做法从文件头推出 config 与元数据，
-    交给引擎的 model-check 判定家族。"""
+    """GGUF 没有 config.json：通过 splash 1.7.7 的 install.gguf 从文件头推出配置并校验量化，
+    再把配置与软链目录交给引擎的 model-check 判定家族。"""
+    if not splash_backend.installed():
+        pytest.skip("需要已安装的 splash 才能验证 install.gguf 推导")
     seen = {}
 
     def check(*args):
         seen["args"] = args
         seen["config"] = json.loads(Path(args[2]).read_text())
-        seen["meta"] = json.loads(Path(args[3]).read_text())
+        seen["headers"] = sorted(p.name for p in Path(args[3]).iterdir())
         return "Qwen3.8-27B"
 
     monkeypatch.setattr(splash_backend, "_model_check", check)
     d = make_gguf_model(tmp_path, "g")
     assert splash_backend.family(d) == "Qwen3.8-27B"
     assert seen["args"][:2] == ("gguf", "none")
+    assert seen["headers"] == ["Qwen3.8-27B-UD-Q4_K_XL.gguf"]
     assert seen["config"] == {"model_type": "qwen3_5", "text_config": {
         "hidden_size": 5120, "max_position_embeddings": 262144, "num_attention_heads": 24,
         "num_key_value_heads": 4, "head_dim": 256, "num_hidden_layers": 64,   # 不算 MTP 层
         "model_type": "qwen3_5_text", "vocab_size": 3}}
-    assert seen["meta"]["unsigned"]["qwen35.block_count"] == 65
-    assert seen["meta"]["string"]["general.architecture"] == "qwen35"
-    assert "tokenizer.ggml.tokens" not in seen["meta"]["string"]     # 数组不进标量元数据
+
+    # Qwen4-35B-A3B（qwen4exp 架构）必须带出 num_experts，且目录里有 LoRA 时会被忽略
+    q4 = make_gguf_model(tmp_path, "q4", meta=QWEN4EXP,
+                         files=("Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf",
+                                "Qwen4-35B-A3B-Uncensored-LoRA.gguf"),
+                         tensors=[("blk.0.attn_q.weight", 12, (64, 64))])
+    monkeypatch.setattr(splash_backend, "_model_check",
+                        lambda *args: (seen.update(q4_cfg=json.loads(Path(args[2]).read_text()),
+                                                   q4_headers=sorted(p.name for p in Path(args[3]).iterdir())),
+                                       "Qwen4-35B-A3B")[1])
+    assert splash_backend.family(q4) == "Qwen4-35B-A3B"
+    assert seen["q4_headers"] == ["Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf"]
+    assert seen["q4_cfg"] == {"model_type": "qwen4_exp", "text_config": {
+        "hidden_size": 2048, "max_position_embeddings": 1048576, "num_attention_heads": 16,
+        "num_key_value_heads": 2, "head_dim": 256, "num_experts": 256,
+        "num_hidden_layers": 40, "model_type": "qwen4_exp_text", "vocab_size": 3}}
 
     d = make_gguf_model(tmp_path, "bf16", meta=dict(QWEN35, **{"general.file_type": 32}))
     with pytest.raises(SplashError, match="BF16"):
         splash_backend.family(d)
+    # 即使 file_type 标成量化，张量本身大部分是 BF16（type=30）也要被 require_quantized 拦下
+    d_bf16_tensors = make_gguf_model(tmp_path, "bf16-tensors", meta=QWEN35,
+                                     tensors=[("blk.0.attn_q.weight", 30, (64, 64))])
+    with pytest.raises(SplashError, match="BF16"):
+        splash_backend.family(d_bf16_tensors)
     d = make_gguf_model(tmp_path, "llama", meta={"general.architecture": "llama"})
     with pytest.raises(SplashError, match="llama"):
         splash_backend.family(d)
@@ -750,13 +850,64 @@ def test_config_has_no_repetition_settings():
     assert not any(k.startswith("repetition") for k in backend.Config().as_dict())
 
 
+def test_inkling2_defaulted_vision_processor_and_inspect_fields(tmp_path, monkeypatch):
+    """Inkling-2-Mini MLX 转换版常不写 preprocessor_config.json，有 model.vision_tower. 就算支持看图；
+    inspect_model_dir 能识别 Qwen4 GGUF 的 general.name 及 Inkling2 MLX 的 n_routed_experts/model_max_length。"""
+    inc = tmp_path / "Inkling-2-Mini-4bit"
+    inc.mkdir()
+    (inc / "config.json").write_text(json.dumps({
+        "model_type": "inkling2",
+        "quantization": {"bits": 4},
+        "text_config": {"n_routed_experts": 128, "num_experts_per_tok": 4, "model_max_length": 131072},
+        "vision_config": {"model_type": "inkling2_vision"},
+    }))
+    (inc / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"model.vision_tower.patch_embed.weight": "model.safetensors"}
+    }))
+    (inc / "model.safetensors").write_bytes(b"x")
+    assert splash_backend.model_files(inc) == (inc, None, True)
+
+    monkeypatch.setattr(splash_backend, "installed", lambda: True)
+    monkeypatch.setattr(splash_backend, "family", lambda p: "Inkling-2-Mini" if p == inc else "Qwen4-35B-A3B")
+    info_inc = backend.inspect_model_dir(str(inc))
+    assert info_inc["ok"] and info_inc["vision"] is True
+    assert info_inc["moe"] == "128专家/激活4" and info_inc["context"] == 131072
+
+    q4 = make_gguf_model(tmp_path, "Qwen4-35B-A3B-Uncensored-GGUF-AD-Q5_K_M", meta=QWEN4EXP,
+                         files=("Qwen4-35B-A3B-Uncensored-AD-Q5_K_M.gguf",
+                                "Qwen4-35B-A3B-Uncensored-LoRA.gguf",
+                                "mmproj-Qwen4-35B-A3B-BF16.gguf"))
+    info_q4 = backend.inspect_model_dir(str(q4))
+    assert info_q4["ok"] and info_q4["family"] == "Qwen4-35B-A3B" and info_q4["vision"] is True
+    assert info_q4["quant"] == "AD-Q5_K_M"
+    assert info_q4["moe"] == "256专家/激活8" and info_q4["context"] == 1048576
+
+
 def test_draft_repo_falls_back_when_registry_unreadable(monkeypatch):
     """install.families 不是 splash 的公开接口，升级后读不到时用内置表。"""
     monkeypatch.setattr(splash_backend, "_DRAFT_REPOS", None)
     monkeypatch.setattr(splash_backend, "_python", lambda *a, **k: subprocess.CompletedProcess(
         [], 1, stdout="", stderr="ModuleNotFoundError: No module named 'install.families'"))
-    assert splash_backend.draft_repo("Qwen3.8-27B") == "incoai/Qwen3.8-27B-DFlash2"
-    assert splash_backend.draft_repo("Qwen3.8-Flash-Next") == "incoai/Qwen3.8-Flash-Next-DFlash2"
+    expected = {
+        "Qwen3.8-27B": "incoai/Qwen3.8-27B-DFlash2",
+        "Qwen3.6-35B-A3B": "incoai/Qwen3.6-35B-A3B-DFlash2",
+        "Qwen3.5-122B-A10B": "incoai/Ornith-1.5-122B-DFlash2",
+        "Qwen3.8-Flash-Next": "incoai/Qwen3.8-Flash-Next-DFlash2",
+        "Qwen4-35B-A3B": "RadixArk/Qwen4-35B-A3B-Dflash2",
+        "Flint": "incoai/Flint-DFlash2",
+        "Inkling-2-Mini": "incoai/Inkling-2-Mini-DFlash2",
+    }
+    for fam, repo in expected.items():
+        assert splash_backend.draft_repo(fam) == repo
+
+
+def test_draft_repo_reads_splash_177_families(monkeypatch):
+    """所装 splash 1.7.7 的 install.families 里所有家族（含 Qwen4-35B-A3B）能动态读出并与内置表一致。"""
+    if not splash_backend.installed():
+        pytest.skip("需要已安装的 splash")
+    monkeypatch.setattr(splash_backend, "_DRAFT_REPOS", None)
+    for fam, repo in splash_backend.KNOWN_DRAFTS.items():
+        assert splash_backend.draft_repo(fam) == repo
 
 
 # ---------- 真模型（设 AXIS_GGUF_MODEL 才跑）----------

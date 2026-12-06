@@ -85,15 +85,27 @@ fi
 say "安装依赖"
 
 # 推理引擎 splash（github.com/incoai/splash）：自带 Python 与 Metal 内核，约 75 MB
+SPLASH_MIN="1.7.7"
 SPLASH_ENGINE="/opt/homebrew/opt/splash/libexec/engine/splash"
-if [[ -x "$SPLASH_ENGINE" ]]; then
-    ok "$(/opt/homebrew/bin/splash --version 2>/dev/null || echo splash)"
-else
+splash_ver() {
+    [[ -x "$SPLASH_ENGINE" ]] || return 0
+    /opt/homebrew/bin/splash --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -1 || true
+}
+SPLASH_VER="$(splash_ver)"
+if [[ -z "$SPLASH_VER" ]]; then
     command -v brew >/dev/null || die "需要 Homebrew 安装推理引擎 splash：https://brew.sh"
     dim "安装推理引擎 splash…"
     brew install -q incoai/tap/splash || die "splash 安装失败，试试单独运行 brew install incoai/tap/splash 看报错"
-    ok "$(/opt/homebrew/bin/splash --version 2>/dev/null || echo splash) 已安装"
+elif [[ "$(printf '%s\n%s\n' "$SPLASH_VER" "$SPLASH_MIN" | sort -V | head -1)" != "$SPLASH_MIN" ]]; then
+    command -v brew >/dev/null || die "splash ${SPLASH_VER} 低于要求的 ${SPLASH_MIN}，请升级：brew upgrade incoai/tap/splash"
+    dim "splash ${SPLASH_VER} 低于要求的 ${SPLASH_MIN}，升级中…"
+    brew upgrade -q incoai/tap/splash || die "splash 升级失败，试试单独运行 brew upgrade incoai/tap/splash 看报错"
 fi
+SPLASH_VER="$(splash_ver)"
+if [[ -z "$SPLASH_VER" ]] || [[ "$(printf '%s\n%s\n' "$SPLASH_VER" "$SPLASH_MIN" | sort -V | head -1)" != "$SPLASH_MIN" ]]; then
+    die "需要 splash ${SPLASH_MIN}+，当前：${SPLASH_VER:-没装好}"
+fi
+ok "$(/opt/homebrew/bin/splash --version 2>/dev/null || echo "splash ${SPLASH_VER}")"
 
 if command -v aria2c >/dev/null; then
     ok "aria2c（多线程下载）"
@@ -124,7 +136,10 @@ is_model() {
     ls "$d"/*.aria2 >/dev/null 2>&1 && return 1
     for g in "$d"/*.gguf; do
         [[ -f "$g" ]] || continue
-        [[ "$(basename "$g" | tr '[:upper:]' '[:lower:]')" == *mmproj* ]] || return 0
+        case "$(basename "$g" | tr '[:upper:]' '[:lower:]')" in
+            *mmproj*|imatrix*|*-imatrix.gguf|*.imatrix.gguf|mtp-*|*-lora.gguf|*.lora.gguf) continue ;;
+            *) return 0 ;;
+        esac
     done
     c="$d/config.json"
     [[ -f "$c" ]] && ls "$d"/*.safetensors >/dev/null 2>&1 || return 1

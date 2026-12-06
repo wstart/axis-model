@@ -285,10 +285,11 @@ class Downloader:
             alive = self.proc is not None and self.proc.poll() is None
             if not alive:
                 total = st.get("total_gb") or 0
-                self.state["status"] = ("done" if total and size >= total * 0.97
-                                        else "stopped")
-                # 轮询每 2 秒一次，只在跃迁那一下打日志
                 rc = self.proc.returncode if self.proc else "?"
+                dest_dir = Path(st["dest"])
+                has_aria2 = dest_dir.is_dir() and any(dest_dir.rglob("*.aria2"))
+                self.state["status"] = ("done" if rc == 0 and not has_aria2 else "stopped")
+                # 轮询每 2 秒一次，只在跃迁那一下打日志
                 took = int(time.time() - st.get("started", time.time()))
                 if self.state["status"] == "done":
                     _log(f"完成 {st.get('repo')} · {size} GB · 耗时 {took}s")

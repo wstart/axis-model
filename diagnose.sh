@@ -39,8 +39,8 @@ if [[ -x "$S/engine/splash" ]]; then
   SV=$(/opt/homebrew/bin/splash --version 2>&1 | tail -1)
   echo "  splash: $SV  ($S)"
   V=$(echo "$SV" | grep -oE '[0-9]+(\.[0-9]+)+' | head -1)
-  [[ "$(printf '%s\n1.4.0\n' "${V:-0}" | sort -V | head -1)" == "1.4.0" ]] \
-    || echo "  ❌ 低于本项目要求的 1.4.0 → brew upgrade incoai/tap/splash"
+  [[ "$(printf '%s\n1.7.7\n' "${V:-0}" | sort -V | head -1)" == "1.7.7" ]] \
+    || echo "  ❌ 低于本项目要求的 1.7.7 → brew upgrade incoai/tap/splash"
 else
   echo "  splash: ❌ 未安装 → brew install incoai/tap/splash（需 M3+、macOS 26.4+）"
 fi
@@ -141,8 +141,8 @@ for R in "$HOME/Desktop/model" "$AXIS_MODEL_ROOT"; do
     inc=""; ls "$d"/*.aria2 >/dev/null 2>&1 && inc="  ⚠️ 有 .aria2 残留=下载未完成"
     echo "    $(basename "$d")  $(du -sh "$d" 2>/dev/null | cut -f1)$inc"
   done
-  # GGUF 模型没有 config.json：按目录里名字不含 mmproj 的 .gguf 找
-  find "$R" -mindepth 2 -maxdepth 2 -name '*.gguf' -not -iname '*mmproj*' -not -path '*/.*' 2>/dev/null \
+  # GGUF 模型没有 config.json：按目录里排除 mmproj/LoRA/imatrix/mtp 后的 .gguf 找
+  find "$R" -mindepth 2 -maxdepth 2 -name '*.gguf' -not -iname '*mmproj*' -not -iname '*-lora.gguf' -not -iname '*.lora.gguf' -not -iname 'imatrix*' -not -iname '*-imatrix.gguf' -not -iname '*.imatrix.gguf' -not -iname 'mtp-*' -not -path '*/.*' 2>/dev/null \
     | while read -r g; do dirname "$g"; done | sort -u | while read -r d; do
     inc=""; ls "$d"/*.aria2 >/dev/null 2>&1 && inc="  ⚠️ 有 .aria2 残留=下载未完成"
     echo "    $(basename "$d")  $(du -sh "$d" 2>/dev/null | cut -f1)  GGUF$inc"

@@ -545,6 +545,11 @@ def test_stats_reads_engine_state(proxy, splash):
               "uptime", "model"):
         assert k in st                                          # 原有键都还在
 
+    # 兼容 splash 只在 capabilities.max_context_tokens 返回上下文上限的情况
+    splash.status = {"capabilities": {"max_context_tokens": 1048576}}
+    st2 = json.loads(request(proxy, "GET", "/stats")[1])
+    assert st2["context_limit"] == 1048576
+
 
 def test_engine_probe_bypasses_proxy(proxy, splash, monkeypatch):
     """系统或环境里设了 HTTP 代理（Clash 之类）时，查本机 splash 不能走代理：代理例外里

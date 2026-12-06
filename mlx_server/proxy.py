@@ -101,10 +101,12 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str,
       Responses 的 reasoning.effort，三种协议同一个开关
     - 默认保留历史轮的思考（preserve_thinking）。Qwen3.6 的模板只给最后一条真实
       用户消息之后的助手轮渲染 <think> 段：用户一追问，上一段工具循环里的助手轮
-      就换了写法，前缀缓存从循环起点失效、整段重算。Qwen3.8 的模板本来就保留。
+      就换了写法，前缀缓存从循环起点失效、整段重算。Qwen3.8、Qwen4 的模板本来就保留。
       Messages 只能经 chat_template_kwargs 传（顶层字段 splash 不读），三种协议
       都走这里；客户端自己设了（顶层 preserve_thinking、kwargs，或 Messages 用
-      context_management 的 clear_thinking 指定了怎么清）就不动
+      context_management 的 clear_thinking 指定了怎么清）就不动；若客户端在
+      chat_template_kwargs 里直接指定了 reasoning_effort（Qwen4 用它控制思考档位），
+      不硬补 enable_thinking 以免触发 Qwen4 模板的冲突检查
     """
     body["model"] = MODEL_ALIAS
     items = body.get("messages", body.get("input"))
@@ -127,7 +129,10 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str,
     if all(body.get(k) is None for k in limits):
         body[limits[0]] = cfg.max_tokens
     kwargs = dict(body.get("chat_template_kwargs") or {})
-    kwargs.setdefault("enable_thinking", cfg.enable_thinking)
+    if kwargs.get("enable_thinking") is None and kwargs.get("reasoning_effort") is None:
+        top_level = body.get("enable_thinking")
+        kwargs["enable_thinking"] = (top_level if isinstance(top_level, bool)
+                                     else cfg.enable_thinking)
     cm = body.get("context_management")
     edits = cm.get("edits") if isinstance(cm, dict) else None
     clears = isinstance(edits, list) and any(
