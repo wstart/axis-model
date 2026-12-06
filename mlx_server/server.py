@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Axis Model 服务：对外固定端口与模型名，推理交给 splash 子进程。
+"""Axis Model 服务：对外固定端口与模型名，推理交给 splash 或 strata 子进程。
 
-splash 负责推理本身（DFlash2 推测解码、前缀缓存、Anthropic / OpenAI 协议），
-这里负责它不管的部分：模型下载与切换、采样默认值与思考开关、TPM 统计与
-请求上下文留存。客户端配置因此永远不必改：端口、axis_model 别名、dsh 用的
+splash / strata 负责推理本身（推测解码、前缀缓存、Anthropic / OpenAI 协议），
+这里负责它们不管的部分：模型下载与双引擎调度切换、采样默认值与思考开关、
+TPM 统计与请求上下文留存。客户端配置因此永远不必改：端口、axis_model 别名、dsh 用的
 /chat/completions 路径都和以前一样。
 
   python3 server.py --model /path/to/mlx-model --port 1234
@@ -315,27 +315,30 @@ class Handler(BaseHTTPRequestHandler):
                         "model_path": ENGINE.model_path if ready else "",
                         "format": ENGINE.format if ready else "",
                         "vision": ENGINE.vision if ready else False,
+                        "engine": getattr(ENGINE, "engine", "") or None,
                         "error": str(ENGINE._load_error) if ENGINE._load_error else "",
                         "loading": loading, "pending": ENGINE.pending,
                         "web": WEB.status() if WEB else {"status": "off", "error": "", "url": ""}})
         elif path in ("/v1/models", "/api/v0/models", "/models"):
             # 客户端按 input_modalities 决定给不给上传图片
             vision = getattr(ENGINE, "vision", True)
+            owner = getattr(ENGINE, "engine", "") or "splash"
             modal = {"vision": vision,
                      "input_modalities": ["text", "image", "pdf"] if vision else ["text"]}
             self._json({"object": "list", "data": [
                 {"id": backend.MODEL_ALIAS, "object": "model", "type": "llm",
-                 "state": "loaded", "owned_by": "splash",
+                 "state": "loaded", "owned_by": owner,
                  "backing_model": ENGINE.model_id, **modal},
                 {"id": ENGINE.model_id, "object": "model", "type": "llm",
-                 "state": "loaded", "owned_by": "splash", **modal},
+                 "state": "loaded", "owned_by": owner, **modal},
             ]})
         elif RESPONSE_ID.fullmatch(path):
             self._passthrough("GET", path)
         elif path == "/stats":
-            st = ENGINE.splash.status()     # 内存与运行状态取自同一次 /status
+            st = getattr(ENGINE, "active_engine", ENGINE.splash).status()     # 内存与运行状态取自同一次 /status
             s = ENGINE.stats.snapshot()
             s["model"] = ENGINE.model_id
+            s["engine"] = getattr(ENGINE, "engine", "") or None
             s.update(memory_stats(st))
             s.update(engine_stats(st))
             self._json(s)
@@ -471,6 +474,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/model/switch":
             target = body.get("path") or ""
             mid = body.get("model_id") or ""
+            req_engine = body.get("engine") or "auto"
+            if not isinstance(req_engine, str) or req_engine not in ("auto", "splash", "strata"):
+                self._json({"ok": False, "pending": False,
+                            "error": f"不支持的引擎：{req_engine}",
+                            "message": f"不支持的引擎：{req_engine}",
+                            "model": ENGINE.model_id if ENGINE.ready else "",
+                            "engine": getattr(ENGINE, "engine", "") or None}, 400)
+                return
             if not target:
                 # 只给 id 时在已发现的模型里查
                 want = body.get("id") or ""
@@ -481,15 +492,21 @@ class Handler(BaseHTTPRequestHandler):
             if not target:
                 self._json({"ok": False, "pending": False, "error": "需要 path 或已知的 id",
                             "message": "需要 path 或已知的 id",
-                            "model": ENGINE.model_id if ENGINE.ready else ""}, 400)
+                            "model": ENGINE.model_id if ENGINE.ready else "",
+                            "engine": getattr(ENGINE, "engine", "") or None}, 400)
                 return
-            msg = ENGINE.load(target, mid)
+            msg = ENGINE.load(target, mid, engine=req_engine)
             # 看结果状态而不是看消息措辞：失败时原模型保持（回滚），ok 为 False；
             # 草稿在下载、下完自动切换时 pending 为 True
             want = str(Path(target).expanduser())
-            self._json({"ok": ENGINE.ready and ENGINE.model_path == want,
+            cur_engine = getattr(ENGINE, "engine", "") or None
+            ok = (ENGINE.ready and ENGINE.model_path == want
+                  and not msg.startswith("加载失败")
+                  and (req_engine == "auto" or cur_engine == req_engine))
+            self._json({"ok": ok,
                         "pending": bool(ENGINE.pending and ENGINE.pending["path"] == want),
-                        "message": msg, "model": ENGINE.model_id if ENGINE.ready else ""})
+                        "message": msg, "model": ENGINE.model_id if ENGINE.ready else "",
+                        "engine": cur_engine})
             return
 
         self._json({"error": f"未知路径 {path}"}, 404)
@@ -662,9 +679,10 @@ class Handler(BaseHTTPRequestHandler):
     # -- 转发 --
 
     def _passthrough(self, method: str, path: str):
-        """原样取自 splash，状态码与 Content-Type 照搬（splash 存下的 Responses 结果）。"""
+        """原样取自活跃推理引擎，状态码与 Content-Type 照搬（splash 存下的 Responses 结果）。"""
         assert ENGINE
-        conn = http.client.HTTPConnection("127.0.0.1", ENGINE.splash.port, timeout=30)
+        port = getattr(ENGINE, "active_engine", ENGINE.splash).port
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
         try:
             conn.request(method, path)
             resp = conn.getresponse()
@@ -689,7 +707,8 @@ class Handler(BaseHTTPRequestHandler):
         请求全得排队，客户端重试时同一个活还会叠着做。
         """
         assert ENGINE
-        conn = http.client.HTTPConnection("127.0.0.1", ENGINE.splash.port)
+        port = getattr(ENGINE, "active_engine", ENGINE.splash).port
+        conn = http.client.HTTPConnection("127.0.0.1", port)
         holder: dict[str, Any] = {}
 
         def _run():
@@ -741,7 +760,7 @@ class Handler(BaseHTTPRequestHandler):
         if not key:
             return done
         wbody = proxy.warmup_body(upath, body)
-        port = ENGINE.splash.port
+        port = getattr(ENGINE, "active_engine", ENGINE.splash).port
 
         def run():
             t = time.time()
@@ -777,7 +796,8 @@ class Handler(BaseHTTPRequestHandler):
     def _proxy(self, path: str, body: dict[str, Any]):
         assert ENGINE
         t0 = time.time()
-        proxy.prepare_body(body, ENGINE.cfg, path, vision=getattr(ENGINE, "vision", True))
+        proxy.prepare_body(body, ENGINE.cfg, path, vision=getattr(ENGINE, "vision", True),
+                           engine=getattr(ENGINE, "engine", "") or "splash")
         upath = proxy.FORWARD[path]
         warm = self._warmup(upath, body)
         try:
@@ -911,6 +931,8 @@ def main():
     ap.add_argument("--dsh", default="", help="网页界面 dsh 的私有安装目录（install-dsh.sh 装的），"
                                               "留空则不起网页界面")
     ap.add_argument("--dsh-sessions", default="", help="dsh 对话记录目录，留空则放在 dsh 自己的目录里")
+    ap.add_argument("--engine", choices=("auto", "splash", "strata"), default="auto",
+                    help="推理引擎：auto（默认，splash 优先）| splash | strata")
     args = ap.parse_args()
 
     # 先占住端口再加载模型。端口被占（另一个实例还在跑）时立刻退出并说清楚，
@@ -932,7 +954,7 @@ def main():
     ENGINE = backend.Backend("", "", ctx_dir, cache_dir, port=args.port + 1)
     # 状态文件按端口分开：基准、测试实例也是命令行起的，共用一份会把线上服务记的模型覆盖掉
     state = backend.STATE_DIR / f"state-{args.port}.json"
-    threading.Thread(target=ENGINE.startup, args=(args.model, args.model_id, state),
+    threading.Thread(target=ENGINE.startup, args=(args.model, args.model_id, state, args.engine),
                      daemon=True).start()
     threading.Thread(target=ENGINE.watch, daemon=True).start()
     if args.dsh:
@@ -942,14 +964,17 @@ def main():
                               backend.STATE_DIR / f"dsh-login-{args.port}.url")
         threading.Thread(target=WEB.run, daemon=True).start()
 
-    # launchd 停服务发的是 SIGTERM：先让 splash 把前缀缓存写盘再退出，下次启动直接接上
+    # launchd 停服务发的是 SIGTERM：先让推理引擎把前缀缓存写盘再退出，下次启动直接接上
     def _on_term(signum, frame):
         if WEB:
             print("[退出] 停止网页界面…", flush=True)
             WEB.stop()
         if ENGINE:
             print("[退出] 停止推理引擎（缓存先写盘）…", flush=True)
-            ENGINE.splash.stop()
+            if hasattr(ENGINE, "stop"):
+                ENGINE.stop()
+            else:
+                ENGINE.splash.stop()
         print("[退出] 完成", flush=True)
         os._exit(0)
 

@@ -750,7 +750,7 @@ def test_switched_model_survives_restart(fake_engine, tmp_path):
     eng = backend.Backend("", "", None, port=1)
     eng.startup(str(a), "local", state)
     eng.load(str(b))
-    assert json.loads(state.read_text()) == {"model_arg": str(a), "path": str(b)}
+    assert json.loads(state.read_text()) == {"model_arg": str(a), "path": str(b), "engine": "splash"}
 
     # 重启，--model 没变：接着用换上的那个（--model-id 是给 a 起的名字，不套到 b 上）
     eng = backend.Backend("", "", None, port=1)
@@ -761,7 +761,7 @@ def test_switched_model_survives_restart(fake_engine, tmp_path):
     eng = backend.Backend("", "", None, port=1)
     eng.startup(str(c), "local", state)
     assert eng.model_path == str(c)
-    assert json.loads(state.read_text()) == {"model_arg": str(c), "path": str(c)}
+    assert json.loads(state.read_text()) == {"model_arg": str(c), "path": str(c), "engine": "splash"}
 
 
 def test_backend_built_outside_main_does_not_touch_state(fake_engine, monkeypatch, tmp_path):
@@ -797,7 +797,7 @@ def test_health_while_loading(fake_engine, serve):
     port = serve(eng)
     h = json.loads(request(port, "GET", "/health")[1])
     assert h == {"status": "loading", "model": "Qwen3.8-27B-GGUF-UD-Q4_K_XL", "model_path": "",
-                 "format": "", "vision": False, "error": "",
+                 "format": "", "vision": False, "engine": None, "error": "",
                  "loading": {"model": "Qwen3.8-27B-GGUF-UD-Q4_K_XL", "reason": "startup", "since": 1},
                  "pending": None, "web": {"status": "off", "error": "", "url": ""}}
 

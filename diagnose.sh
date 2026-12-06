@@ -45,6 +45,22 @@ else
   echo "  splash: ❌ 未安装 → brew install incoai/tap/splash（需 M3+、macOS 26.4+）"
 fi
 
+STRATA_BIN=$(command -v strata 2>/dev/null || true)
+[[ -n "$STRATA_BIN" ]] || { [[ -x "$HOME/.local/bin/strata" ]] && STRATA_BIN="$HOME/.local/bin/strata"; }
+if [[ -n "$STRATA_BIN" ]]; then
+  STV=$("$STRATA_BIN" --version 2>&1 | tail -1)
+  echo "  strata（可选第二引擎）: $STV  ($STRATA_BIN)"
+  ST_ENG_DIR="${STRATA_COMPONENTS_DIR:-$HOME/.local/share/strata/components}/engine"
+  ST_METAL=$(ls -d "$ST_ENG_DIR"/*-metal 2>/dev/null | sort -V | tail -1 || true)
+  if [[ -n "$ST_METAL" && -x "$ST_METAL/strata" ]]; then
+    echo "  strata Mac Metal 引擎: $(basename "$ST_METAL")  ($ST_METAL)"
+  else
+    echo "  strata Mac Metal 引擎: 未安装（可选：若需用 Strata 推理可先运行一次 strata 初始化 Metal 引擎）"
+  fi
+else
+  echo "  strata（可选第二引擎）: 未安装（可选：支持 Gyro、SSD 专家流式大模型与 M1/M2）"
+fi
+
 hr "3. LaunchAgent"
 if [[ -f "$PLIST" ]]; then
   echo "  plist: $PLIST"
@@ -59,7 +75,7 @@ echo "  提示：第二列是上次退出码，非 0 表示崩溃过"
 
 hr "4. 进程与端口"
 pgrep -fl "server.py" | sed 's/^/  /' || echo "  ❌ 没有 server.py 进程"
-pgrep -fl "server.server" | sed 's/^/  /' || echo "  ❌ 没有 splash 子进程（没加载模型时正常）"
+pgrep -fl "server\.server|serve\.server" | sed 's/^/  /' || echo "  ❌ 没有推理引擎子进程（splash/strata，没加载模型时正常）"
 lsof -nP -iTCP:$PORT -sTCP:LISTEN 2>/dev/null | sed 's/^/  /' || echo "  ❌ 没有进程监听 $PORT"
 
 hr "5. 健康检查"
@@ -74,11 +90,12 @@ else
   echo "  ❌ 连不上 http://127.0.0.1:$PORT"
 fi
 
-# splash 子进程监听在对外端口 +1，只接本机
-SPLASH_PORT=$((PORT + 1))
-echo "  --- splash :$SPLASH_PORT ---"
-echo "  /ready: HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$SPLASH_PORT/ready")（200=就绪，503=没就绪或内存告急，000=没在监听）"
-ST=$(curl -s --max-time 5 "http://127.0.0.1:$SPLASH_PORT/status" 2>/dev/null)
+# 推理子进程（splash / strata）监听在对外端口 +1，只接本机
+ENGINE_PORT=$((PORT + 1))
+ACTIVE_ENGINE=$(jget "$H" engine)
+echo "  --- 推理引擎(${ACTIVE_ENGINE:-splash}) :$ENGINE_PORT ---"
+echo "  /ready: HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$ENGINE_PORT/ready")（200=就绪，503=没就绪或内存告急，000=没在监听；Strata 看 /health）"
+ST=$(curl -s --max-time 5 "http://127.0.0.1:$ENGINE_PORT/status" 2>/dev/null)
 if [[ -n "$ST" ]]; then
   echo "  ready: $(jget "$ST" ready)   thermal_state: $(jget "$ST" thermal_state)（serious/critical 会降频变慢）"
   # recovering=引擎在重启，stopped=splash 多次失败后不再重启，error 是原因
@@ -124,6 +141,8 @@ for k in ('--model', '--model-root', '--cache-dir', '--context-dir', '--dsh', '-
     if k in a:
         v = a[a.index(k) + 1]
         print(f"  {k}: {v}  →  {'✓ 存在' if os.path.exists(v) else '❌ 不存在'}")
+if '--engine' in a:
+    print(f"  --engine: {a[a.index('--engine') + 1]}")
 w = d.get('WorkingDirectory', '')
 print(f"  WorkingDirectory: {w}  →  {'✓ 存在' if os.path.isdir(w) else '❌ 不存在'}")
 sp = os.path.join(w, 'server.py')
@@ -147,7 +166,11 @@ for R in "$HOME/Desktop/model" "$AXIS_MODEL_ROOT"; do
     inc=""; ls "$d"/*.aria2 >/dev/null 2>&1 && inc="  ⚠️ 有 .aria2 残留=下载未完成"
     echo "    $(basename "$d")  $(du -sh "$d" 2>/dev/null | cut -f1)  GGUF$inc"
   done
-  find "$R" -maxdepth 2 \( -name config.json -o -name '*.gguf' \) -not -path '*/.*' 2>/dev/null | grep -q . \
+  find "$R" -mindepth 2 -maxdepth 2 -name 'strata-*.json' -not -path '*/.*' 2>/dev/null \
+    | while read -r sc; do dirname "$sc"; done | sort -u | while read -r d; do
+    echo "    $(basename "$d")  $(du -sh "$d" 2>/dev/null | cut -f1)  Strata"
+  done
+  find "$R" -maxdepth 2 \( -name config.json -o -name '*.gguf' -o -name 'strata-*.json' \) -not -path '*/.*' 2>/dev/null | grep -q . \
     || echo "    (没有完整模型)"
 done
 

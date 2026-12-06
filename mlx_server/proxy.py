@@ -1,4 +1,4 @@
-"""转发：把客户端请求改写后交给 splash，并从响应里抠出统计用的数字。"""
+"""转发：把客户端请求改写后交给 splash 或 strata，并从响应里抠出统计用的数字。"""
 
 from __future__ import annotations
 
@@ -84,8 +84,46 @@ def dsh_context_first(messages: list[Any]) -> None:
     messages[i:j] = ctx + [m for m in head if not _lead_text(m).startswith(_DSH_CONTEXT)]
 
 
+def _sync_strata_thinking(body: dict[str, Any], path: str, kwargs: dict[str, Any]) -> None:
+    """Strata 的 /v1/messages 与 /v1/responses 不读 chat_template_kwargs，只认各自协议的
+    thinking / output_config / reasoning.effort；这里把面板和请求协商好的开关同步过去，
+    让 Strata 与 splash 遵守同一套思考开关。"""
+    en = kwargs.get("enable_thinking")
+    eff = kwargs.get("reasoning_effort")
+    if path == "/v1/messages":
+        if en is False:
+            body["thinking"] = {"type": "disabled"}
+        elif en is True:
+            t = body.get("thinking")
+            if isinstance(t, dict) and t.get("type") == "disabled":
+                body["thinking"] = {"type": "enabled"}
+            if not body.get("output_config") and not (isinstance(body.get("thinking"), dict)
+                                                      and body["thinking"].get("budget_tokens")):
+                body["output_config"] = {"effort": "high"}
+        elif eff and not body.get("output_config"):
+            body["output_config"] = {"effort": eff}
+    elif path == "/v1/responses":
+        r = dict(body.get("reasoning")) if isinstance(body.get("reasoning"), dict) else {}
+        if en is False:
+            r["effort"] = "none"
+            body["reasoning"] = r
+        elif en is True:
+            if r.get("effort") in (None, "", "none", "off", "disabled", "false", "minimal"):
+                r["effort"] = "high"
+            body["reasoning"] = r
+        elif eff:
+            r.setdefault("effort", eff)
+            body["reasoning"] = r
+    else:
+        # OpenAI /chat/completions：Strata 读 chat_template_kwargs，但顶层 reasoning_effort=none
+        # 在非 ling32 模型上会先置关闭；面板强制开思考时清掉顶层关闭词
+        if en is True and str(body.get("reasoning_effort") or "").strip().lower() in (
+                "none", "off", "disabled", "false", "minimal"):
+            body.pop("reasoning_effort", None)
+
+
 def prepare_body(body: dict[str, Any], cfg: Config, path: str,
-                 vision: bool = True) -> dict[str, Any]:
+                 vision: bool = True, engine: str = "splash") -> dict[str, Any]:
     """转发前改写请求体。
 
     - model 统一换成别名：客户端各报各的模型名（Claude Code 的后台任务会用
@@ -98,7 +136,8 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str,
     - 思考开关以面板为准，除非请求自己在 chat_template_kwargs 里指定了：
       Qwen 模板默认思考，Anthropic 的 thinking 字段又压不过模板开关。
       splash 里 kwargs 的 enable_thinking 也压过 Chat 的 reasoning_effort 与
-      Responses 的 reasoning.effort，三种协议同一个开关
+      Responses 的 reasoning.effort，三种协议同一个开关；engine="strata" 时同步
+      写入 Strata 对应协议字段（thinking / output_config / reasoning.effort）
     - 默认保留历史轮的思考（preserve_thinking）。Qwen3.6 的模板只给最后一条真实
       用户消息之后的助手轮渲染 <think> 段：用户一追问，上一段工具循环里的助手轮
       就换了写法，前缀缓存从循环起点失效、整段重算。Qwen3.8、Qwen4 的模板本来就保留。
@@ -140,6 +179,8 @@ def prepare_body(body: dict[str, Any], cfg: Config, path: str,
     if body.get("preserve_thinking") is None and not clears:
         kwargs.setdefault("preserve_thinking", True)
     body["chat_template_kwargs"] = kwargs
+    if engine == "strata":
+        _sync_strata_thinking(body, path, kwargs)
     return body
 
 

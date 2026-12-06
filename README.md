@@ -4,8 +4,11 @@
 当后端；浏览器打开 `http://127.0.0.1:1234` 就是 Axis 的智能体网页界面（基于 DeepSeek
 Harness，即 dsh，换成 Axis 品牌、只用本机模型）。
 
-推理引擎用 [splash](https://github.com/incoai/splash)（DFlash2 推测解码 + 专用
-Metal 内核 + 前缀缓存），外面一层服务负责固定端口与模型名、模型下载与切换、
+推理引擎默认用 [splash](https://github.com/incoai/splash)（DFlash2 推测解码 + 专用
+Metal 内核 + 前缀缓存），并可选接入 [Strata](https://github.com/Niko1221/Strata)
+作为第二引擎（`splash` 优先；遇到 `Qwen3.8-Flash-Next` 的超内存 SSD 专家流式加载、
+Gyro 量化、已有 `strata-*.json` 配置或未装 `splash` 的 Apple Silicon / macOS 15+
+机器时自动或手动走 `Strata`）。外面一层服务负责固定端口与模型名、模型下载与双引擎切换、
 采样默认值、统计与请求上下文留存，并自带一份 [dsh](https://github.com/deepseek-ai/deepseek-harness)
 作网页界面，再加一个 macOS 菜单栏管理应用。客户端配置永远不用改：端口、
 `axis_model` 别名、dsh 用的路径都固定。
@@ -13,7 +16,7 @@ Metal 内核 + 前缀缓存），外面一层服务负责固定端口与模型�
 ```
 Claude Code ───/v1/messages──────────┐
 dsh 命令行 ────/chat/completions─────┤
-OpenAI 客户端 ─/v1/responses 等──────┼──> Axis 服务 :1234 ──转发──> splash :1235 ──> 本地模型
+OpenAI 客户端 ─/v1/responses 等──────┼──> Axis 服务 :1234 ──转发──> splash / strata :1235 ──> 本地模型
 浏览器 ────网页、/api、WebSocket─────┘    （管理 / 统计）           （推理 / 缓存）
                                           │          ▲
                        模型接口以外的路径  ▼          │ /v1/messages
@@ -26,8 +29,8 @@ OpenAI 客户端 ─/v1/responses 等──────┼──> Axis 服务 :1
 
 ## 实测数据
 
-在 M3 Max 128GB 上，模型 Qwen3.6-35B-A3B-8bit（MoE 激活 3B）。旧版是 mlx-lm +
-自研前缀缓存（5483235），新版是 splash 1.4.0：
+在 M3 Max 128GB 上，模型 Qwen3.6-35B-A3B-8bit（MoE 激活 3B）。以下为当时旧版
+mlx-lm + 自研前缀缓存（5483235）与 splash 1.4.0 的实测对照：
 
 | 场景 | 旧版 mlx-lm | splash |
 |---|---|---|
@@ -43,6 +46,10 @@ OpenAI 客户端 ─/v1/responses 等──────┼──> Axis 服务 :1
 回放基准每步输出极短，体现不出解码速度，反而放大了新项目首次的劣势
 （原因见下节）。实际用 Claude Code 时一次回复常有几百上千 token，上面那个编码任务
 快 2–4 倍（4 倍那次是相同 prompt、几乎整段命中的最好情况）。27B 的数据见「选模型」。
+
+升级到 splash 1.7.7 后新增 `Qwen4-35B-A3B` 家族：在 M3 Max 128 GB 上实测
+`Qwen4-35B-A3B-Uncensored AD-Q5_K_M` 实占约 28.6 GB 内存，原生 1M 上下文，解码
+**146–217 tok/s**。
 
 ## 为什么换成 splash
 
@@ -65,18 +72,20 @@ splash 给每个模型家族配了一个专门训练的 DFlash2 草稿模型（1
 ## 功能
 
 **推理服务**（`mlx_server/`）
-- 推理由 splash 子进程完成，随服务启停；Anthropic Messages、OpenAI Chat
-  Completions、OpenAI Responses 三种协议共用一套缓存，前缀缓存落盘、重启后接上
+- 推理由 splash（优先）或可选 Strata 子进程完成，随服务启停；Anthropic Messages、
+  OpenAI Chat Completions、OpenAI Responses 三种协议共用服务端，splash 前缀缓存
+  落盘、重启后接上
 - 网页界面也在 :1234 上：浏览器打开 `http://127.0.0.1:1234` 就是 dsh（智能体对话、
   工具调用、读写文件、会话历史），Axis 品牌，只用本机模型，不接任何外部大模型 API；
   「设置 → MCP 服务器」里可视化管理 MCP 服务器；自带固定版本的 Node 与 dsh，不依赖机器上
   原有的 dsh（见「网页界面」）
 - 任何 model 名都接受（Claude Code 后台任务会用 haiku 之类的名字），统一路由到当前模型
 - 支持 MLX 与 GGUF 两种格式；GGUF 仓库里有多个量化版本时只下选中的那个
-- 模型切换不重启服务，切换失败自动回到原来的模型；缺配套草稿模型时自动下载，
-  下完自动加载；记住上次加载的模型，重启后接着用（命令行 `--model` 改了以命令行为准）
+- 模型切换不重启服务，切换失败自动回到原来的模型；按模型自动调度或手动指定引擎
+  （`auto` / `splash` / `strata`）；使用 splash 缺配套草稿模型时自动下载，下完自动加载；
+  记住上次加载的模型与引擎，重启后接着用（命令行 `--model` / `--engine` 改了以命令行为准）
 - 先监听端口、再在后台加载模型，加载期间 `/health` 回 `loading`；推理引擎出故障
-  自动恢复（splash 进程退出或引擎停止重启时重新加载，10 分钟内最多 3 次）
+  自动恢复（引擎进程退出或停止重启时重新加载，10 分钟内最多 3 次）
 - 一组新工具第一次出现时并发预热工具定义段，换项目、开新会话时首个请求少算一大段
 - 能看图的模型（GGUF 带 `mmproj`）支持图片与 PDF；纯文本模型收到图片时换成文字
   占位，会话不会从此每轮报错
@@ -118,6 +127,19 @@ splash 不支持的模型会被跳过并说明原因。
 要求：**M3 及以上芯片、macOS 26.4+**（splash 的 Metal 内核所需）、Homebrew、
 Python 3.10+（服务只用标准库）、Swift 5.9+（Xcode 命令行工具）。
 
+可选第二推理引擎 **Strata**（[Niko1221/Strata](https://github.com/Niko1221/Strata)）：
+双引擎模式下始终 `splash` 优先，仅在遇到 `Qwen3.8-Flash-Next` 的超内存 SSD
+专家流式加载、Gyro 量化、目录自带 `strata-*.json` 配置，或未装 `splash` 的
+Apple Silicon（M1 及以上、macOS 15+）机器时使用 `Strata`。不需要可不装；按需运行
+下面一行安装 CLI 与 Metal 引擎组件即可：
+
+```bash
+curl -fsSL https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o /tmp/strata-install.sh && sh /tmp/strata-install.sh && strata update --yes
+```
+
+（`./install.sh` 默认会检查并安装 `splash`，因此 M1/M2 或 macOS 15+ 机器若只用
+`Strata`，可跳过 `./install.sh`，直接参考下方「手动部署」运行 `server.py`。）
+
 从旧版（mlx-lm 推理）更新过来的：应用内「更新」拉下代码后服务会进入待命，
 提示未安装 splash。在仓库目录跑一次 `./install.sh` 即可（装 splash、重写服务
 配置、清掉旧版留在缓存目录里的 `slot-*.safetensors`，模型与设置都沿用）。
@@ -141,7 +163,7 @@ Python 3.10+（服务只用标准库）、Swift 5.9+（Xcode 命令行工具）�
 「第几步 / 共 5 步」和进度条：
 
 1. 检查更新：拉取代码
-2. 检查推理引擎 splash：没装就 `brew install incoai/tap/splash`，低于 1.4.0 就 `brew upgrade`；
+2. 检查推理引擎 splash：没装就 `brew install incoai/tap/splash`，低于 1.7.7 就 `brew upgrade`；
    芯片或系统不满足（M3+、macOS 26.4+）则停在这里，正在跑的服务和应用照常可用
 3. 检查网页界面 dsh：服务配置是加网页界面之前的旧版时，改跑 `install.sh` 重新配置
 4. 重编译菜单栏应用，编完立刻换上：图标只消失一两秒，新应用接着显示后面的进度
@@ -178,7 +200,8 @@ defaults write local.axismodel serverDir -string "$PWD/mlx_server"
 cd mlx_server
 python3 server.py --model /path/to/model --port 1234 \
   --cache-dir ~/Library/Caches/AxisModel/prompt-cache \
-  --model-root ~/Desktop/model
+  --model-root ~/Desktop/model \
+  --engine auto   # 可选 auto（默认，splash 优先）/ splash / strata
 ```
 
 想开机自启就把 `deploy/com.local.mlxserver.plist` 里的 `YOUR_USERNAME`
@@ -261,7 +284,7 @@ claude
 日志与记录都在 `~/.axis_log`：
 
 ```
-server.log        服务日志（splash 与 dsh 的输出也在里面，分别带 [splash]、[dsh] 前缀）
+server.log        服务日志（splash、strata 与 dsh 的输出也在里面，分别带 [splash]、[strata]、[dsh] 前缀）
 update.log        应用内「更新」的输出；build.log 是编译菜单栏应用的输出
 update-status     应用内「更新」的进度（第几步、结果或失败原因），面板据此显示
 install.log       网页上点「重新安装」时 install.sh 的输出（只留最近一次）
@@ -277,18 +300,22 @@ dsh-sessions/     网页界面的对话记录（dsh 的会话文件）
 落到 `<模型根目录>/Qwen3.8-27B-GGUF-UD-Q4_K_XL/`。内存小于 32 GB 时可在同一
 仓库里选更小的版本。
 
-splash 1.4.0 只支持下面三个家族（及其微调版），按模型配置判定，与仓库名无关。
+splash 1.7.7 支持下面 7 个家族（及其微调版），按模型配置判定，与仓库名无关。
 格式可以是 GGUF（Unsloth 的 1–8 bit 各版本，含 UD 混合精度），也可以是 MLX 量化
 （affine 2–8bit、mxfp4、nvfp4）。不支持的模型在「从目录加载」时会直接给出原因。
 
 | 家族 | GGUF 例子 | MLX 例子 | 草稿模型 |
 |---|---|---|---|
+| Qwen4-35B-A3B（原生 1M 上下文） | `unsloth/Qwen4-35B-A3B-GGUF` 或社区破甲版 | `mlx-community/Qwen4-35B-A3B-4bit` | `RadixArk/Qwen4-35B-A3B-Dflash2` |
 | Qwen3.8-27B（dense） | `unsloth/Qwen3.8-27B-GGUF` 选 `UD-Q4_K_XL` | `mlx-community/Qwen3.8-27B-4bit` | `incoai/Qwen3.8-27B-DFlash2` |
 | Qwen3.6-35B-A3B（MoE 激活 3B） | `unsloth/Qwen3.6-35B-A3B-GGUF` | `mlx-community/Qwen3.6-35B-A3B-8bit` | `incoai/Qwen3.6-35B-A3B-DFlash2` |
-| Qwen3.8-Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`（未在本机实测） | — | `incoai/Qwen3.8-Flash-Next-DFlash2` |
+| Qwen3.8-Flash-Next | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF`（未在本机实测；可选走 Strata 流式/Gyro） | — | `incoai/Qwen3.8-Flash-Next-DFlash2` |
+| Qwen3.5-122B-A10B（Ornith-1.5-122B） | — | — | `incoai/Ornith-1.5-122B-DFlash2` |
+| Flint | — | — | `incoai/Flint-DFlash2` |
+| Inkling-2-Mini | — | — | `incoai/Inkling-2-Mini-DFlash2` |
 
-草稿模型不用手动下：第一次加载某个家族的模型时服务会自动下载对应的草稿
-（1–4 GB，放在模型目录下），下完自动加载；下载期间正在用的模型照常可用。
+草稿模型不用手动下：使用 splash 第一次加载某个家族的模型时，服务会自动下载对应的草稿
+（1–4 GB，放在模型目录下），下完自动加载；下载期间正在用的模型照常可用（走 Strata 引擎时不需草稿）。
 
 两个常用模型的速度（M3 Max 128GB，实测）：
 
@@ -321,21 +348,24 @@ convert(hf_path="path/to/bf16", mlx_path="path/to/8bit", quantize=True, q_bits=8
 ## 接口
 
 ```
-POST /v1/messages          Anthropic 协议（支持 stream），转发给 splash
+POST /v1/messages          Anthropic 协议（支持 stream），转发给当前推理引擎（splash / strata）
 POST /v1/messages/count_tokens
-POST /chat/completions     OpenAI/DeepSeek 协议（dsh 用，支持 stream），转发给 splash；
+POST /chat/completions     OpenAI/DeepSeek 协议（dsh 用，支持 stream），转发给当前推理引擎；
                            /v1/chat/completions 同
-POST /v1/responses         OpenAI Responses 协议，转发给 splash
+POST /v1/responses         OpenAI Responses 协议，转发给当前推理引擎
 GET  /v1/models            模型列表（axis_model 与当前模型，含能否看图）
 GET  /health               status：loading=正在加载模型，ok=可用，standby=待命（error 给原因）；
-                           model_path 是当前模型目录，pending 是等草稿下完再加载的模型；
+                           model_path 是当前模型目录，engine 是当前引擎（splash/strata），
+                           pending 是等草稿下完再加载的模型；
                            web 是网页界面的状态（running/starting/failed/missing/off 与原因）
-GET  /stats                TPM/RPM、缓存命中率（窗口与累计）、内存（GiB）、最近请求的首字延迟与
-                           生成/预填速度、上下文上限、正在处理的请求及其预填进度、温度与内存压力
+GET  /stats                TPM/RPM、缓存命中率（窗口与累计）、内存（GiB）、engine（当前引擎）、
+                           最近请求的首字延迟与生成/预填速度、上下文上限、正在处理的请求及其
+                           预填进度、温度与内存压力
 GET  /contexts             最近请求；/contexts/<id> 取完整上下文
 GET|POST /config           采样参数
-GET  /models/available     可切换模型；POST /model/switch 切换（失败时回到原来的模型）
-POST /model/inspect        检查任意目录能否由 splash 加载（含模型家族）
+GET  /models/available     可切换模型（含 engine、engines、streaming）；POST /model/switch 切换，
+                           支持可选 "engine": "auto"|"splash"|"strata"（失败时回到原来的模型）
+POST /model/inspect        检查任意目录能否加载（含模型家族、engine、engines、streaming）
 POST /hub/resolve          解析粘贴的链接/仓库名，返回体积等信息；GGUF 仓库另给 variants（各版本）
 POST /install              在后台跑仓库的 install.sh（网页上的「重新安装」按钮），GET /install
                            看是否在跑与最近 40 行输出
@@ -344,6 +374,8 @@ POST /hub/download         下载；GGUF 仓库用 variant 选版本，落到 <�
 其他路径                    网页界面（dsh）：页面、/api、WebSocket 原样转给它；/v1/ 下的
                            未知路径不转，回接口格式的 404
 ```
+
+命令行启动参数新增 `--engine auto|splash|strata`（默认 `auto`，`splash` 优先；含 `strata-*.json`、需 SSD 专家流式加载或未装 `splash` 时自动选 `strata`）。
 
 ## 安全
 
@@ -371,9 +403,12 @@ Claude Code、dsh 等客户端不带 Origin，不受影响；用 curl 发 POST �
 
 ## 已知限制
 
-- 需要 M3 及以上芯片、macOS 26.4+；M1/M2 用不了 splash
-- splash 1.4.0 只支持 Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.8-Flash-Next 三个家族
-  （见「选模型」）
+- `splash` 需要 M3 及以上芯片、macOS 26.4+（M1/M2 用不了 `splash`）；仅用可选
+  `Strata` 引擎（通过 `server.py` 启动）时支持 Apple Silicon M1+ / macOS 15+
+- `splash 1.7.7` 支持 Qwen4-35B-A3B、Qwen3.8-27B、Qwen3.6-35B-A3B、Qwen3.8-Flash-Next、
+  Qwen3.5-122B-A10B（Ornith-1.5-122B）、Flint、Inkling-2-Mini 共 7 个家族（见「选模型」）；
+  `Strata` 目前主要支持 `Qwen3.8-Flash-Next` 量化 GGUF 与自带 `strata-*.json` 配置的目录，
+  不支持 MLX 格式
 - 一组新工具第一次出现时要把工具定义段完整算一遍（见「为什么换成 splash」）；
   27B dense 冷预填只有约 330 tok/s，这一步要等一分钟上下，更在意速度可换 35B MoE
 - MoE 模型上 splash 默认按耗时决定每轮校验几个草稿 token，同一贪心请求每次输出
